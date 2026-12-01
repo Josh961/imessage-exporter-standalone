@@ -1,5 +1,5 @@
 /*!
- These are the link previews that iMessage generates when sending links.
+ Link previews iMessage generates when sending links.
 
  They may contain metadata, even if the page the link points to no longer exists on the internet.
 */
@@ -13,7 +13,7 @@ use crate::{
         collaboration::CollaborationMessage,
         music::MusicMessage,
         placemark::PlacemarkMessage,
-        variants::{BalloonProvider, URLOverride},
+        variants::{BalloonProvider, HasUrl, URLOverride},
     },
     util::plist::{get_bool_from_dict, get_string_from_dict, get_string_from_nested_dict},
 };
@@ -26,19 +26,19 @@ pub struct URLMessage<'a> {
     pub title: Option<&'a str>,
     /// The webpage's `<og:description>` attribute
     pub summary: Option<&'a str>,
-    /// The URL that ended up serving content, after all redirects
+    /// URL that served the preview content.
     pub url: Option<&'a str>,
-    /// The original url, before any redirects
+    /// Original URL before redirects.
     pub original_url: Option<&'a str>,
-    /// The type of webpage Apple thinks the link represents
+    /// Apple-provided item type.
     pub item_type: Option<&'a str>,
     /// Up to 4 image previews displayed in the background of the bubble
     pub images: Vec<&'a str>,
-    /// Icons that represent the website, generally the favicon or apple-touch-icon
+    /// Website icon URLs.
     pub icons: Vec<&'a str>,
-    /// The name of a website
+    /// Website name.
     pub site_name: Option<&'a str>,
-    /// Indicates whether this is a placeholder link preview that needs to be loaded
+    /// `true` when Messages stored the link as an unloaded placeholder preview.
     pub placeholder: bool,
 }
 
@@ -51,10 +51,8 @@ impl<'a> BalloonProvider<'a> for URLMessage<'a> {
             url: get_string_from_nested_dict(url_metadata, "URL"),
             original_url: get_string_from_nested_dict(url_metadata, "originalURL"),
             item_type: get_string_from_dict(url_metadata, "itemType"),
-            images: URLMessage::get_array_from_nested_dict(url_metadata, "images")
-                .unwrap_or_default(),
-            icons: URLMessage::get_array_from_nested_dict(url_metadata, "icons")
-                .unwrap_or_default(),
+            images: URLMessage::get_array_from_nested_dict(url_metadata, "images"),
+            icons: URLMessage::get_array_from_nested_dict(url_metadata, "icons"),
             site_name: get_string_from_dict(url_metadata, "siteName"),
             placeholder: get_bool_from_dict(url_metadata, "richLinkIsPlaceholder").unwrap_or(false),
         })
@@ -62,7 +60,7 @@ impl<'a> BalloonProvider<'a> for URLMessage<'a> {
 }
 
 impl<'a> URLMessage<'a> {
-    /// Gets the subtype of the URL message based on the payload
+    /// Parse the concrete URL-balloon subtype from the payload.
     pub fn get_url_message_override(
         payload: &'a Value,
     ) -> Result<URLOverride<'a>, PlistParseError> {
@@ -84,10 +82,9 @@ impl<'a> URLMessage<'a> {
         Err(PlistParseError::NoPayload)
     }
 
-    /// Extract the main dictionary of data from the body of the payload
+    /// Extract the main metadata dictionary from the payload.
     ///
-    /// There are two known ways this data is stored: the more recent `richLinkMetadata` style,
-    /// or some kind of social integration stored under a `metadata` key
+    /// Messages stores this data under either `richLinkMetadata` or `metadata`.
     fn get_body(payload: &'a Value) -> Result<&'a Value, PlistParseError> {
         let root_dict = payload.as_dictionary().ok_or_else(|| {
             PlistParseError::InvalidType("root".to_string(), "dictionary".to_string())
@@ -117,22 +114,37 @@ impl<'a> URLMessage<'a> {
     ///     ...
     /// ]
     /// ```
-    fn get_array_from_nested_dict(payload: &'a Value, key: &str) -> Option<Vec<&'a str>> {
-        payload
-            .as_dictionary()?
-            .get(key)?
-            .as_dictionary()?
-            .get(key)?
-            .as_array()?
+    fn get_array_from_nested_dict(payload: &'a Value, key: &str) -> Vec<&'a str> {
+        let Some(items) = payload
+            .as_dictionary()
+            .and_then(|root| root.get(key))
+            .and_then(Value::as_dictionary)
+            .and_then(|nested| nested.get(key))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+
+        items
             .iter()
-            .map(|item| get_string_from_nested_dict(item, "URL"))
+            .filter_map(|item| get_string_from_nested_dict(item, "URL"))
             .collect()
     }
 
-    /// Get the redirected URL from a URL message, falling back to the original URL, if it exists
+    /// Resolve this message's URL via [`HasUrl::get_url`].
     #[must_use]
     pub fn get_url(&self) -> Option<&str> {
-        self.url.or(self.original_url)
+        <Self as HasUrl>::get_url(self)
+    }
+}
+
+impl HasUrl for URLMessage<'_> {
+    fn url(&self) -> Option<&str> {
+        self.url
+    }
+
+    fn original_url(&self) -> Option<&str> {
+        self.original_url
     }
 }
 
@@ -142,9 +154,25 @@ mod url_tests {
         message_types::{url::URLMessage, variants::BalloonProvider},
         util::plist::parse_ns_keyed_archiver,
     };
-    use plist::Value;
+    use plist::{Dictionary, Value};
     use std::env::current_dir;
     use std::fs::File;
+
+    fn nested_url(url: &str) -> Value {
+        let inner = Dictionary::from_iter([("URL".to_string(), Value::String(url.to_string()))]);
+
+        let outer = Dictionary::from_iter([("URL".to_string(), Value::Dictionary(inner))]);
+
+        Value::Dictionary(outer)
+    }
+
+    fn nested_array_payload(key: &str, items: Vec<Value>) -> Value {
+        let inner = Dictionary::from_iter([(key.to_string(), Value::Array(items))]);
+
+        let outer = Dictionary::from_iter([(key.to_string(), Value::Dictionary(inner))]);
+
+        Value::Dictionary(outer)
+    }
 
     #[test]
     fn test_parse_url_me() {
@@ -261,6 +289,34 @@ mod url_tests {
         };
 
         assert_eq!(balloon, expected);
+    }
+
+    #[test]
+    fn test_get_array_from_nested_dict_skips_malformed_entries() {
+        let payload = nested_array_payload(
+            "images",
+            vec![
+                nested_url("https://example.com/first.png"),
+                Value::Dictionary(Dictionary::new()),
+                nested_url(""),
+                nested_url("https://example.com/second.png"),
+            ],
+        );
+
+        assert_eq!(
+            URLMessage::get_array_from_nested_dict(&payload, "images"),
+            vec![
+                "https://example.com/first.png",
+                "https://example.com/second.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_get_array_from_nested_dict_returns_empty_for_missing_list() {
+        let payload = Value::Dictionary(Dictionary::new());
+
+        assert!(URLMessage::get_array_from_nested_dict(&payload, "icons").is_empty());
     }
 
     #[test]

@@ -1,35 +1,35 @@
 diff --git a/imessage-exporter/Cargo.toml b/imessage-exporter/Cargo.toml
-index cb7bfe3..b0abe41 100644
+index de93a74..b152e77 100644
 --- a/imessage-exporter/Cargo.toml
 +++ b/imessage-exporter/Cargo.toml
-@@ -18,3 +18,5 @@ imessage-database = { path = "../imessage-database" }
- rpassword = "=7.5.3"
- rusqlite = { version = "=0.40.0", features = ["blob", "bundled"] }
- crabapple = { version = "=0.4.7" }
+@@ -16,3 +16,5 @@ fs2 = "=0.4.3"
+ imessage-database = { path = "../imessage-database" }
+ rpassword = "=7.5.4"
+ crabapple = { version = "=0.4.8" }
 +serde = { version = "1.0", features = ["derive"] }
 +serde_json = "1.0"
-diff --git a/imessage-exporter/src/app/compatibility/attachment_manager.rs b/imessage-exporter/src/app/compatibility/attachment_manager.rs
-index 528a3f3..de63af9 100644
---- a/imessage-exporter/src/app/compatibility/attachment_manager.rs
-+++ b/imessage-exporter/src/app/compatibility/attachment_manager.rs
-@@ -135,6 +135,15 @@ impl AttachmentManager {
-         config: &Config,
-     ) -> Result<(), ConversionError> {
-         if !matches!(self.mode, AttachmentManagerMode::Disabled) {
-+            // Videos are the only attachments large enough to matter for upload size.
-+            // Live Photo sequences use a video MIME type but are small, so they stay.
-+            if config.options.skip_videos
-+                && let MediaType::Video(ext) = attachment.mime_type()
-+                && !ext.eq_ignore_ascii_case("heics")
-+            {
-+                return Ok(());
-+            }
+diff --git a/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs b/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs
+index 81b9da8..305d16d 100644
+--- a/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs
++++ b/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs
+@@ -140,6 +140,15 @@ impl AttachmentManager {
+             return Ok(Plan::Skip);
+         }
+ 
++        // Videos are the only attachments large enough to matter for upload size.
++        // Live Photo sequences use a video MIME type but are small, so they stay.
++        if config.options.skip_videos
++            && let MediaType::Video(ext) = attachment.mime_type()
++            && !ext.eq_ignore_ascii_case("heics")
++        {
++            return Ok(Plan::Skip);
++        }
 +
-             // Resolve the path to the attachment
-             let Some(attachment_path) = attachment.resolved_attachment_path(
-                 &config.options.platform,
-@@ -347,3 +356,85 @@ mod tests {
-         assert_eq!(AttachmentManagerMode::from_cli("invalid"), None);
+         let Some(target) = AttachmentTarget::resolve(message, attachment, config) else {
+             return Err(ConversionError::UnresolvedPath {
+                 transfer_name: attachment.transfer_name.clone(),
+@@ -297,3 +306,85 @@ impl AttachmentManager {
+         Ok(file)
      }
  }
 +
@@ -46,7 +46,7 @@ index 528a3f3..de63af9 100644
 +        },
 +    };
 +
-+    /// Run one attachment through the manager and report where it was copied, if anywhere
++    /// Run one attachment through the manager and report where it was copied, if anywhere.
 +    fn copy_attachment(skip_videos: bool, mime_type: &str, file_name: &str) -> Option<PathBuf> {
 +        let source = unique_test_dir("skip-videos-source").join(file_name);
 +        fs::write(&source, b"attachment bytes").unwrap();
@@ -61,13 +61,13 @@ index 528a3f3..de63af9 100644
 +        attachment.mime_type = Some(mime_type.to_string());
 +        attachment.transfer_name = Some(file_name.to_string());
 +
-+        config
-+            .options
-+            .attachment_manager
-+            .handle_attachment(&Config::fake_message(), &mut attachment, &config)
-+            .unwrap();
-+
-+        attachment.copied_path
++        let message = Config::fake_message();
++        let manager = &config.options.attachment_manager;
++        let plan = manager.plan(&message, &attachment, &config).unwrap();
++        manager
++            .execute(plan, &message, &attachment, &config)
++            .unwrap()
++            .map(|file| file.path)
 +    }
 +
 +    fn assert_copied(copied: Option<PathBuf>, extension: &str) {
@@ -115,7 +115,7 @@ index 528a3f3..de63af9 100644
 +    }
 +}
 diff --git a/imessage-exporter/src/app/compatibility/backup.rs b/imessage-exporter/src/app/compatibility/backup.rs
-index 9834e49..a27a1d1 100644
+index f36bc47..ecb298e 100644
 --- a/imessage-exporter/src/app/compatibility/backup.rs
 +++ b/imessage-exporter/src/app/compatibility/backup.rs
 @@ -1,5 +1,5 @@
@@ -166,20 +166,34 @@ index 9834e49..a27a1d1 100644
  /// Prompt the user for the backup password, reading from the controlling terminal.
  fn prompt_for_password() -> Result<String, RuntimeError> {
      if !stdin().is_terminal() {
+diff --git a/imessage-exporter/src/app/compatibility/models.rs b/imessage-exporter/src/app/compatibility/models.rs
+index 3fb9c25..5319576 100644
+--- a/imessage-exporter/src/app/compatibility/models.rs
++++ b/imessage-exporter/src/app/compatibility/models.rs
+@@ -229,6 +229,9 @@ mod test {
+ 
+     #[test]
+     fn can_find_program() {
++        #[cfg(target_family = "windows")]
++        assert!(exists("where"));
++        #[cfg(not(target_family = "windows"))]
+         assert!(exists("ls"));
+     }
+ 
 diff --git a/imessage-exporter/src/app/options.rs b/imessage-exporter/src/app/options.rs
-index dadd406..90cb4bc 100644
+index 859a6ea..121fc29 100644
 --- a/imessage-exporter/src/app/options.rs
 +++ b/imessage-exporter/src/app/options.rs
 @@ -2,7 +2,7 @@
-  Represents CLI options and validation logic.
+  CLI option parsing and validation.
  */
  
--use std::path::PathBuf;
-+use std::{collections::BTreeSet, path::PathBuf};
+-use std::{env::home_dir, path::PathBuf};
++use std::{collections::BTreeSet, env::home_dir, path::PathBuf};
  
  use clap::{Arg, ArgAction, ArgMatches, Command, crate_version};
  
-@@ -40,9 +40,12 @@ pub const OPTION_PLATFORM: &str = "platform";
+@@ -44,10 +44,13 @@ pub const OPTION_PLATFORM: &str = "platform";
  pub const OPTION_BYPASS_FREE_SPACE_CHECK: &str = "ignore-disk-warning";
  pub const OPTION_USE_CALLER_ID: &str = "use-caller-id";
  pub const OPTION_CONVERSATION_FILTER: &str = "conversation-filter";
@@ -187,30 +201,31 @@ index dadd406..90cb4bc 100644
  pub const OPTION_CLEARTEXT_PASSWORD: &str = "cleartext-password";
  pub const OPTION_CUSTOM_CONTACTS_DB_PATH: &str = "contacts-path";
  pub const OPTION_NO_PROGRESS: &str = "no-progress";
+ pub const OPTION_USE_MESSAGE_TIMES: &str = "use-message-times";
 +pub const OPTION_LIST_CONTACTS: &str = "list-contacts";
 +pub const OPTION_SKIP_VIDEOS: &str = "skip-videos";
  
  // Other CLI Text
  pub const SUPPORTED_FILE_TYPES: &str = "txt, html";
-@@ -65,6 +68,8 @@ pub struct Options {
+@@ -70,6 +73,8 @@ pub struct Options {
      pub attachment_manager: AttachmentManager,
-     /// If true, emit diagnostic information to stdout
+     /// Whether to emit diagnostic information to stdout.
      pub diagnostic: bool,
-+    /// If true, list all contacts and group chats
++    /// Whether to list all contacts and group chats.
 +    pub list_contacts: bool,
-     /// The type of file we are exporting data to
+     /// Selected export format.
      pub export_type: Option<ExportType>,
-     /// Where the app will save exported data
-@@ -89,6 +94,8 @@ pub struct Options {
-     pub contacts_path: Option<PathBuf>,
-     /// If false, suppress the export progress bar regardless of TTY state
+     /// Directory where exported data is written.
+@@ -98,6 +103,8 @@ pub struct Options {
      pub show_progress: bool,
-+    /// If true, do not copy video attachments
+     /// Whether to stamp transcript and attachment files with message dates.
+     pub use_message_times: bool,
++    /// Whether to omit video attachments when copying files.
 +    pub skip_videos: bool,
  }
  
- // Override Debug default impl to avoid printing the cleartext password if it's set
-@@ -99,6 +106,7 @@ impl std::fmt::Debug for Options {
+ // Redact the cleartext backup password from debug output.
+@@ -108,6 +115,7 @@ impl std::fmt::Debug for Options {
              .field("attachment_root", &self.attachment_root)
              .field("attachment_manager", &self.attachment_manager)
              .field("diagnostic", &self.diagnostic)
@@ -218,15 +233,15 @@ index dadd406..90cb4bc 100644
              .field("export_type", &self.export_type)
              .field("export_path", &self.export_path)
              .field("query_context", &self.query_context)
-@@ -115,6 +123,7 @@ impl std::fmt::Debug for Options {
-             )
+@@ -126,6 +134,7 @@ impl std::fmt::Debug for Options {
              .field("contacts_path", &self.contacts_path)
              .field("show_progress", &self.show_progress)
+             .field("use_message_times", &self.use_message_times)
 +            .field("skip_videos", &self.skip_videos)
              .finish()
      }
  }
-@@ -126,6 +135,7 @@ impl Options {
+@@ -137,6 +146,7 @@ impl Options {
          let attachment_root: Option<&String> = args.get_one(OPTION_ATTACHMENT_ROOT);
          let attachment_manager_type: Option<&String> = args.get_one(OPTION_ATTACHMENT_MANAGER);
          let diagnostic = args.get_flag(OPTION_DIAGNOSTIC);
@@ -234,7 +249,7 @@ index dadd406..90cb4bc 100644
          let export_file_type: Option<&String> = args.get_one(OPTION_EXPORT_TYPE);
          let user_export_path: Option<&String> = args.get_one(OPTION_EXPORT_PATH);
          let start_date: Option<&String> = args.get_one(OPTION_START_DATE);
-@@ -136,9 +146,11 @@ impl Options {
+@@ -147,10 +157,12 @@ impl Options {
          let platform_type: Option<&String> = args.get_one(OPTION_PLATFORM);
          let ignore_disk_space = args.get_flag(OPTION_BYPASS_FREE_SPACE_CHECK);
          let conversation_filter: Option<&String> = args.get_one(OPTION_CONVERSATION_FILTER);
@@ -242,31 +257,53 @@ index dadd406..90cb4bc 100644
          let cleartext_password: Option<&String> = args.get_one(OPTION_CLEARTEXT_PASSWORD);
          let contacts_path: Option<&String> = args.get_one(OPTION_CUSTOM_CONTACTS_DB_PATH);
          let show_progress = !args.get_flag(OPTION_NO_PROGRESS);
+         let use_message_times = args.get_flag(OPTION_USE_MESSAGE_TIMES);
 +        let skip_videos = args.get_flag(OPTION_SKIP_VIDEOS);
  
          // Build the export type
          let export_type: Option<ExportType> = match export_file_type {
-@@ -161,7 +173,9 @@ impl Options {
+@@ -173,8 +185,10 @@ impl Options {
                  (custom_name.is_some(), OPTION_CUSTOM_NAME),
                  (use_caller_id, OPTION_USE_CALLER_ID),
                  (conversation_filter.is_some(), OPTION_CONVERSATION_FILTER),
 +                (selected_chat_ids.is_some(), OPTION_SELECTED_CHAT_IDS),
                  (!show_progress, OPTION_NO_PROGRESS),
+                 (use_message_times, OPTION_USE_MESSAGE_TIMES),
 +                (skip_videos, OPTION_SKIP_VIDEOS),
              ];
              for (set, opt) in format_deps {
                  if set {
-@@ -183,7 +197,9 @@ impl Options {
+@@ -185,8 +199,8 @@ impl Options {
+             }
+         }
+ 
+-        // Absent both of these, there is no work to do: bail before any data source is opened
+-        if !diagnostic && export_type.is_none() {
++        // Absent all of these, there is no work to do: bail before any data source is opened
++        if !diagnostic && !list_contacts && export_type.is_none() {
+             return Err(RuntimeError::InvalidOptions(format!(
+                 "Neither --{OPTION_EXPORT_TYPE} nor --{OPTION_DIAGNOSTIC} was set; nothing to do! Use --help to see usage."
+             )));
+@@ -194,6 +208,7 @@ impl Options {
+ 
+         // During `diagnostics`, none of these may be set
+         let diag_conflicts = [
++            (list_contacts, OPTION_LIST_CONTACTS),
+             (attachment_manager_type.is_some(), OPTION_ATTACHMENT_MANAGER),
+             (user_export_path.is_some(), OPTION_EXPORT_PATH),
+             (no_lazy, OPTION_DISABLE_LAZY_LOADING),
+@@ -203,8 +218,10 @@ impl Options {
              (use_caller_id, OPTION_USE_CALLER_ID),
              (custom_name.is_some(), OPTION_CUSTOM_NAME),
              (conversation_filter.is_some(), OPTION_CONVERSATION_FILTER),
 +            (selected_chat_ids.is_some(), OPTION_SELECTED_CHAT_IDS),
              (!show_progress, OPTION_NO_PROGRESS),
+             (use_message_times, OPTION_USE_MESSAGE_TIMES),
 +            (skip_videos, OPTION_SKIP_VIDEOS),
          ];
          for (set, opt) in diag_conflicts {
              if diagnostic && set {
-@@ -200,6 +216,12 @@ impl Options {
+@@ -221,6 +238,12 @@ impl Options {
              )));
          }
  
@@ -276,10 +313,10 @@ index dadd406..90cb4bc 100644
 +            )));
 +        }
 +
-         // Build query context
-         let mut query_context = QueryContext::default();
-         if let Some(start) = start_date
-@@ -212,6 +234,9 @@ impl Options {
+         // Choose the zone before setting date filters to use midnight in the
+         // same zone for filtering and rendering.
+         let timezone = Zone::Local;
+@@ -237,6 +260,9 @@ impl Options {
          {
              return Err(RuntimeError::InvalidOptions(format!("{why}")));
          }
@@ -289,7 +326,7 @@ index dadd406..90cb4bc 100644
  
          // We have to allocate a PathBuf here because it can be created from data owned by this function in the default state
          let db_path = match user_path {
-@@ -290,6 +315,7 @@ impl Options {
+@@ -327,6 +353,7 @@ impl Options {
              attachment_root: attachment_root.cloned(),
              attachment_manager: AttachmentManager::from(attachment_manager_mode),
              diagnostic,
@@ -297,15 +334,15 @@ index dadd406..90cb4bc 100644
              export_type,
              export_path,
              query_context,
-@@ -302,6 +328,7 @@ impl Options {
-             cleartext_password: cleartext_password.cloned(),
+@@ -341,6 +368,7 @@ impl Options {
              contacts_path: contacts_path.cloned().map(PathBuf::from),
              show_progress,
+             use_message_times,
 +            skip_videos,
          })
      }
  
-@@ -379,12 +406,20 @@ fn get_command() -> Command {
+@@ -426,12 +454,20 @@ fn get_command() -> Command {
              .action(ArgAction::SetTrue)
              .display_order(0),
          )
@@ -327,7 +364,7 @@ index dadd406..90cb4bc 100644
              .value_name(SUPPORTED_FILE_TYPES),
          )
          .arg(
-@@ -392,7 +427,7 @@ fn get_command() -> Command {
+@@ -439,7 +475,7 @@ fn get_command() -> Command {
              .short('c')
              .long(OPTION_ATTACHMENT_MANAGER)
              .help(format!("Specify an optional method to use when copying message attachments\n`clone` will copy all files without converting anything\n`basic` will copy all files and convert HEIC images to JPEG\n`full` will copy all files and convert HEIC files to JPEG, CAF to MP4, and MOV to MP4\nIf omitted, the default is `{}`\nImageMagick is required to convert images on non-macOS platforms\nffmpeg is required to convert audio on non-macOS platforms and video on all platforms\n", AttachmentManagerMode::default()))
@@ -336,25 +373,25 @@ index dadd406..90cb4bc 100644
              .value_name(SUPPORTED_ATTACHMENT_MANAGER_MODES),
          )
          .arg(
-@@ -400,7 +435,7 @@ fn get_command() -> Command {
+@@ -447,7 +483,7 @@ fn get_command() -> Command {
                  .short('p')
                  .long(OPTION_DB_PATH)
-                 .help(format!("Specify an optional custom path for the iMessage database location\nFor macOS, specify a path to a `chat.db` file\nFor iOS, specify a path to the root of a device backup directory\nIf the iOS backup is encrypted, --{OPTION_CLEARTEXT_PASSWORD} can be passed or you will be prompted for the password\nIf omitted, the default directory is {}\n", default_db_path().display()))
+                 .help(format!("Specify an optional custom path for the iMessage database location\nFor macOS, specify a path to a `chat.db` file\nFor iOS, specify a path to the root of a device backup directory\nIf the iOS backup is encrypted, --{OPTION_CLEARTEXT_PASSWORD} can be passed or you will be prompted for the password\nIf omitted, the default directory is {}\n", default_db_path().map_or_else(|| format!("~/{DEFAULT_PATH_MACOS}"), |path| path.display().to_string())))
 -                .display_order(3)
 +                .display_order(4)
                  .value_name("path/to/source"),
          )
          .arg(
-@@ -408,7 +443,7 @@ fn get_command() -> Command {
+@@ -455,7 +491,7 @@ fn get_command() -> Command {
                  .short('r')
                  .long(OPTION_ATTACHMENT_ROOT)
-                 .help(format!("Specify an optional custom path to look for attachment data in\nOnly use this if attachments are stored separately from the database's default location\nThe provided path should be absolute\nThis option affects both the `Attachments` and `StickerCache` directories\nAlso works with jailbroken iOS sms.db databases (use `--platform macOS`)\nHas no effect on iOS backups\nThe default location is {}\n", DEFAULT_MESSAGES_ROOT.replacen('~', &home(), 1)))
+                 .help(format!("Specify an optional custom path to look for attachment data in\nOnly use this if attachments are stored separately from the database's default location\nThe provided path should be absolute\nThis option affects both the `Attachments` and `StickerCache` directories\nAlso works with jailbroken iOS sms.db databases (use `--platform macOS`)\nHas no effect on iOS backups\nThe default location is {}\n", expand_home(DEFAULT_MESSAGES_ROOT)))
 -                .display_order(4)
 +                .display_order(5)
                  .value_name("path/to/messages/root"),
          )
          .arg(
-@@ -416,7 +451,7 @@ fn get_command() -> Command {
+@@ -463,7 +499,7 @@ fn get_command() -> Command {
              .short('a')
              .long(OPTION_PLATFORM)
              .help("Specify the platform the database was created on\nIf omitted, the platform type is determined automatically\n")
@@ -363,16 +400,16 @@ index dadd406..90cb4bc 100644
              .value_name(SUPPORTED_PLATFORMS),
          )
          .arg(
-@@ -424,7 +459,7 @@ fn get_command() -> Command {
+@@ -471,7 +507,7 @@ fn get_command() -> Command {
                  .short('o')
                  .long(OPTION_EXPORT_PATH)
-                 .help(format!("Specify an optional custom directory for outputting exported data\nIf omitted, the default directory is {}/{DEFAULT_OUTPUT_DIR}\n", home()))
+                 .help(format!("Specify an optional custom directory for outputting exported data\nIf omitted, the default directory is {}\n", default_export_path().display()))
 -                .display_order(6)
 +                .display_order(7)
                  .value_name("path/to/save/files"),
          )
          .arg(
-@@ -432,7 +467,7 @@ fn get_command() -> Command {
+@@ -479,7 +515,7 @@ fn get_command() -> Command {
                  .short('s')
                  .long(OPTION_START_DATE)
                  .help("The start date filter\nOnly messages sent on or after this date will be included\n")
@@ -381,7 +418,7 @@ index dadd406..90cb4bc 100644
                  .value_name("YYYY-MM-DD"),
          )
          .arg(
-@@ -440,7 +475,7 @@ fn get_command() -> Command {
+@@ -487,7 +523,7 @@ fn get_command() -> Command {
                  .short('e')
                  .long(OPTION_END_DATE)
                  .help("The end date filter\nOnly messages sent before this date will be included\n")
@@ -390,7 +427,7 @@ index dadd406..90cb4bc 100644
                  .value_name("YYYY-MM-DD"),
          )
          .arg(
-@@ -449,14 +484,14 @@ fn get_command() -> Command {
+@@ -496,14 +532,14 @@ fn get_command() -> Command {
                  .long(OPTION_DISABLE_LAZY_LOADING)
                  .help("Do not include `loading=\"lazy\"` in HTML export `img` tags\nThis will make pages load slower but PDF generation work\n")
                  .action(ArgAction::SetTrue)
@@ -407,7 +444,7 @@ index dadd406..90cb4bc 100644
          )
          .arg(
              Arg::new(OPTION_USE_CALLER_ID)
-@@ -464,7 +499,7 @@ fn get_command() -> Command {
+@@ -511,7 +547,7 @@ fn get_command() -> Command {
                  .long(OPTION_USE_CALLER_ID)
                  .help(format!("Use the database owner's caller ID in exports instead of \"Me\"\nConflicts with --{OPTION_CUSTOM_NAME}\n"))
                  .action(ArgAction::SetTrue)
@@ -416,7 +453,7 @@ index dadd406..90cb4bc 100644
          )
          .arg(
              Arg::new(OPTION_BYPASS_FREE_SPACE_CHECK)
-@@ -472,30 +507,36 @@ fn get_command() -> Command {
+@@ -519,30 +555,36 @@ fn get_command() -> Command {
                  .long(OPTION_BYPASS_FREE_SPACE_CHECK)
                  .help("Bypass the disk space check when exporting data\nBy default, exports will not run if there is not enough free disk space\n")
                  .action(ArgAction::SetTrue)
@@ -453,28 +490,36 @@ index dadd406..90cb4bc 100644
              Arg::new(OPTION_CUSTOM_CONTACTS_DB_PATH)
 -                .short('n')
                  .long(OPTION_CUSTOM_CONTACTS_DB_PATH)
-                 .help("Optional custom path for a macOS or iOS contacts database file\nThis should be resolved automatically, but can be manually provided\nHandles from the messages table will be mapped to names in the provided database\nGenerally, one of `AddressBook-v22.abcddb` or `AddressBook.sqlitedb`\n")
+                 .help("Optional custom path for a macOS or iOS contacts database file\nThis should be resolved automatically, but can be manually provided\nHandles from the messages table will be mapped to names in the provided database\nGenerally, one of `AddressBook-v22.abcddb` or `AddressBook.sqlitedb`\nFor an iOS backup, pass this option to use a custom Contacts database instead of the copy in the backup\n")
 -                .display_order(15)
 +                .display_order(17)
                  .value_name("path"),
          )
          .arg(
-@@ -503,8 +544,48 @@ fn get_command() -> Command {
+@@ -550,17 +592,57 @@ fn get_command() -> Command {
                  .long(OPTION_NO_PROGRESS)
                  .help("Disable the on-screen progress bar regardless of context\nBy default, the progress bar is shown only when stderr is a terminal,\nso headless invocations (CI, output redirected to a logfile) stay clean automatically.\nUse this flag to suppress the bar even in an interactive terminal.\n")
                  .action(ArgAction::SetTrue)
 -                .display_order(16),
 +                .display_order(18),
          )
+         .arg(
+             Arg::new(OPTION_USE_MESSAGE_TIMES)
+                 .long(OPTION_USE_MESSAGE_TIMES)
+                 .help("Stamp transcripts with the earliest and latest message dates in this export\nAlso set each new attachment file's creation time to its message date\nCreation time is set only on macOS and Windows\n")
+                 .action(ArgAction::SetTrue)
+-                .display_order(17),
++                .display_order(19),
++        )
 +        .arg(
 +            Arg::new(OPTION_SKIP_VIDEOS)
 +                .long(OPTION_SKIP_VIDEOS)
 +                .help("Do not copy video attachments\nEvery other attachment type is still copied\nLive Photo sequences are treated as images and kept\n")
 +                .action(ArgAction::SetTrue)
-+                .display_order(19),
-+        )
-+}
-+
++                .display_order(20),
+         )
+ }
+ 
 +fn parse_selected_chat_ids(raw: &str) -> Result<BTreeSet<i32>, RuntimeError> {
 +    let mut chat_ids = BTreeSet::new();
 +
@@ -506,10 +551,12 @@ index dadd406..90cb4bc 100644
 +    }
 +
 +    Ok(chat_ids)
- }
- 
++}
++
  #[cfg(test)]
-@@ -521,6 +602,7 @@ impl Options {
+ impl Options {
+     pub fn fake_options(export_type: ExportType) -> Options {
+@@ -577,6 +659,7 @@ impl Options {
              attachment_root: None,
              attachment_manager: AttachmentManager::default(),
              diagnostic: false,
@@ -517,15 +564,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(export_type),
              export_path: unique_test_dir("fake-options"),
              query_context: QueryContext::default(),
-@@ -533,6 +615,7 @@ impl Options {
-             cleartext_password: None,
-             contacts_path: None,
-             show_progress: true,
+@@ -595,6 +678,7 @@ impl Options {
+             // bars over test output.
+             show_progress: false,
+             use_message_times: false,
 +            skip_videos: false,
          }
      }
  }
-@@ -544,6 +627,8 @@ pub fn from_command_line() -> ArgMatches {
+@@ -606,6 +690,8 @@ pub fn from_command_line() -> ArgMatches {
  
  #[cfg(test)]
  mod arg_tests {
@@ -534,7 +581,7 @@ index dadd406..90cb4bc 100644
      use imessage_database::util::{
          dirs::default_db_path, platform::Platform, query_context::QueryContext,
      };
-@@ -570,6 +655,7 @@ mod arg_tests {
+@@ -632,6 +718,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
              diagnostic: true,
@@ -542,15 +589,15 @@ index dadd406..90cb4bc 100644
              export_type: None,
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -582,6 +668,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -646,6 +733,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -653,6 +740,7 @@ mod arg_tests {
+@@ -710,6 +798,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
              diagnostic: false,
@@ -558,15 +605,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Html),
              export_path: validate_path(Some(&dir_str), None).unwrap(),
              query_context: QueryContext::default(),
-@@ -665,6 +753,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -724,6 +813,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -685,6 +774,7 @@ mod arg_tests {
+@@ -743,6 +833,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
              diagnostic: false,
@@ -574,15 +621,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Txt),
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -697,6 +787,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -757,6 +848,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -766,6 +857,7 @@ mod arg_tests {
+@@ -851,6 +943,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
              diagnostic: false,
@@ -590,15 +637,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Txt),
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -778,6 +870,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -865,6 +958,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -806,6 +899,7 @@ mod arg_tests {
+@@ -892,6 +986,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
              diagnostic: false,
@@ -606,15 +653,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Txt),
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -818,6 +912,7 @@ mod arg_tests {
-             cleartext_password: Some("password".to_string()),
+@@ -906,6 +1001,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -862,6 +957,7 @@ mod arg_tests {
+@@ -947,6 +1043,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
              diagnostic: false,
@@ -622,15 +669,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Txt),
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -874,6 +970,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -961,6 +1058,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -894,6 +991,7 @@ mod arg_tests {
+@@ -980,6 +1078,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
              diagnostic: false,
@@ -638,15 +685,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Txt),
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -906,6 +1004,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -994,6 +1093,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -927,6 +1026,7 @@ mod arg_tests {
+@@ -1014,6 +1114,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
              diagnostic: false,
@@ -654,15 +701,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Txt),
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -939,6 +1039,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -1028,6 +1129,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -959,6 +1060,7 @@ mod arg_tests {
+@@ -1047,6 +1149,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Full),
              diagnostic: false,
@@ -670,15 +717,15 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Txt),
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -971,6 +1073,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -1061,6 +1164,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -991,6 +1094,7 @@ mod arg_tests {
+@@ -1080,6 +1184,7 @@ mod arg_tests {
              attachment_root: None,
              attachment_manager: AttachmentManager::from(AttachmentManagerMode::Clone),
              diagnostic: false,
@@ -686,15 +733,38 @@ index dadd406..90cb4bc 100644
              export_type: Some(ExportType::Txt),
              export_path: validate_path(None, None).unwrap(),
              query_context: QueryContext::default(),
-@@ -1003,6 +1107,7 @@ mod arg_tests {
-             cleartext_password: None,
+@@ -1094,6 +1199,7 @@ mod arg_tests {
              contacts_path: None,
              show_progress: true,
+             use_message_times: false,
 +            skip_videos: false,
          };
  
          assert_eq!(actual, expected);
-@@ -1040,6 +1145,56 @@ mod arg_tests {
+@@ -1152,6 +1258,7 @@ mod arg_tests {
+             attachment_root: None,
+             attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+             diagnostic: false,
++            list_contacts: false,
+             export_type: Some(ExportType::Txt),
+             export_path: validate_path(None, None).unwrap(),
+             query_context: QueryContext::default(),
+@@ -1166,6 +1273,7 @@ mod arg_tests {
+             contacts_path: None,
+             show_progress: true,
+             use_message_times: false,
++            skip_videos: false,
+         };
+ 
+         assert_eq!(actual, expected);
+@@ -1189,12 +1297,91 @@ mod arg_tests {
+             "imessage-exporter",
+             "-f",
+             "txt",
+-            "-n",
++            "--contacts-path",
+             "/does/not/exist",
+         ]);
          assert!(Options::from_args(&args).is_err());
      }
  
@@ -748,44 +818,19 @@ index dadd406..90cb4bc 100644
 +        assert!(Options::from_args(&args).is_err());
 +    }
 +
-     #[test]
-     fn cant_build_option_no_lazy_without_format() {
-         let args = get_command().get_matches_from(["imessage-exporter", "-l"]);
-@@ -1065,6 +1220,7 @@ mod arg_tests {
-             attachment_root: None,
-             attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
-             diagnostic: false,
-+            list_contacts: false,
-             export_type: Some(ExportType::Txt),
-             export_path: validate_path(None, None).unwrap(),
-             query_context: QueryContext::default(),
-@@ -1077,6 +1233,7 @@ mod arg_tests {
-             cleartext_password: None,
-             contacts_path: None,
-             show_progress: true,
-+            skip_videos: false,
-         };
- 
-         assert_eq!(actual, expected);
-@@ -1090,7 +1247,33 @@ mod arg_tests {
- 
-     #[test]
-     fn cant_build_option_invalid_contacts_path() {
--        let args = get_command().get_matches_from(["imessage-exporter", "-n", "/does/not/exist"]);
-+        let args = get_command().get_matches_from([
-+            "imessage-exporter",
-+            "--contacts-path",
-+            "/does/not/exist",
-+        ]);
-+        assert!(Options::from_args(&args).is_err());
++    #[test]
++    fn can_build_option_list_contacts() {
++        let args = get_command().get_matches_from(["imessage-exporter", "-b", "-n"]);
++        let actual = Options::from_args(&args).unwrap();
++        assert!(actual.list_contacts);
++        assert!(actual.ignore_disk_space);
++        assert!(actual.export_type.is_none());
 +    }
 +
 +    #[test]
-+    fn can_build_option_list_contacts() {
-+        let args = get_command().get_matches_from(["imessage-exporter", "-n"]);
-+        let actual = Options::from_args(&args).unwrap();
-+        assert!(actual.list_contacts);
-+        assert!(actual.export_type.is_none());
++    fn cant_build_option_diagnostic_flag_with_list_contacts() {
++        let args = get_command().get_matches_from(["imessage-exporter", "-d", "-n"]);
++        assert!(Options::from_args(&args).is_err());
 +    }
 +
 +    #[test]
@@ -799,11 +844,14 @@ index dadd406..90cb4bc 100644
 +    #[test]
 +    fn cant_build_option_skip_videos_without_format() {
 +        let args = get_command().get_matches_from(["imessage-exporter", "--skip-videos"]);
-         assert!(Options::from_args(&args).is_err());
-     }
- 
++        assert!(Options::from_args(&args).is_err());
++    }
++
+     #[test]
+     fn cant_build_option_db_path_only() {
+         let args = get_command().get_matches_from(["imessage-exporter", "-p", "/does/not/exist"]);
 diff --git a/imessage-exporter/src/app/progress.rs b/imessage-exporter/src/app/progress.rs
-index 577581d..9afb061 100644
+index dd9bf10..d2f4437 100644
 --- a/imessage-exporter/src/app/progress.rs
 +++ b/imessage-exporter/src/app/progress.rs
 @@ -9,6 +9,8 @@ use std::{
@@ -815,8 +863,8 @@ index 577581d..9afb061 100644
  const BAR_WIDTH: usize = 20;
  const BAR_FILL: char = '#';
  const BAR_ARROW: char = '>';
-@@ -22,6 +24,18 @@ const HUMAN_COUNT_THRESHOLDS: [(u64, &str); 5] = [
-     (0, ""),                  // no suffix
+@@ -21,6 +23,18 @@ const HUMAN_COUNT_THRESHOLDS: [(u64, &str); 4] = [
+     (1_000, "k"),             // thousand
  ];
  
 +#[derive(Debug, Clone, Serialize, Deserialize)]
@@ -834,9 +882,9 @@ index 577581d..9afb061 100644
  /// Format a number with comma separators
  fn format_with_commas(n: u64) -> String {
      let s = n.to_string();
-@@ -78,12 +92,20 @@ impl ExportProgress {
+@@ -77,12 +91,20 @@ impl ExportProgress {
  
-     /// Starts the progress bar with the specified total length
+     /// Start the progress bar with the specified total length.
      pub fn start(&self, length: i64) {
 +        let length = length.try_into().unwrap_or(0);
 +        self.length.set(length);
@@ -858,9 +906,9 @@ index 577581d..9afb061 100644
          self.draw();
      }
  
-@@ -98,28 +120,38 @@ impl ExportProgress {
+@@ -97,28 +119,38 @@ impl ExportProgress {
  
-     /// Sets the progress bar to busy style with a message
+     /// Draw the busy progress style with a message.
      pub fn set_busy_style(&self, message: String) {
 +        *self.message.borrow_mut() = Some(message.clone());
 +        self.emit_progress(
@@ -877,7 +925,7 @@ index 577581d..9afb061 100644
          self.draw();
      }
  
-     /// Sets the position of the progress bar
+     /// Set the progress bar position.
      pub fn set_position(&self, pos: u64) {
 +        self.position.set(pos);
 +        self.emit_progress("exporting", pos, self.length.get(), None, None);
@@ -900,7 +948,7 @@ index 577581d..9afb061 100644
          self.draw();
          eprintln!();
      }
-@@ -204,6 +236,44 @@ impl ExportProgress {
+@@ -203,6 +235,44 @@ impl ExportProgress {
          let _ = write!(stderr, "{line}\x1b[K");
          let _ = stderr.flush();
      }
@@ -945,8 +993,32 @@ index 577581d..9afb061 100644
  }
  
  impl Default for ExportProgress {
+@@ -215,6 +285,23 @@ impl Default for ExportProgress {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_progress_event_camel_case_json() {
++        let event = ProgressEvent {
++            event_type: "progress".to_string(),
++            phase: "exporting".to_string(),
++            current: 25,
++            total: 100,
++            percentage: 25.0,
++            message: Some("Exporting".to_string()),
++            current_file: None,
++        };
++        let json = serde_json::to_string(&event).unwrap();
++        assert!(json.contains("\"eventType\":\"progress\""));
++        assert!(json.contains("\"phase\":\"exporting\""));
++        assert!(json.contains("\"currentFile\":null"));
++    }
++
+     #[test]
+     fn test_format_with_commas() {
+         assert_eq!(format_with_commas(0), "0");
 diff --git a/imessage-exporter/src/app/runtime.rs b/imessage-exporter/src/app/runtime.rs
-index 7d5aac3..b4d942f 100644
+index be4d3d4..5d1b3e9 100644
 --- a/imessage-exporter/src/app/runtime.rs
 +++ b/imessage-exporter/src/app/runtime.rs
 @@ -4,7 +4,7 @@
@@ -963,12 +1035,12 @@ index 7d5aac3..b4d942f 100644
  use fs2::available_space;
  use imessage_database::{
 +    error::table::TableError,
+     message_types::translation::Translation,
      tables::{
          attachment::Attachment,
-         chat::Chat,
-@@ -39,6 +40,38 @@ use crate::{
- // Maximum length for filenames
- const MAX_LENGTH: usize = 235;
+@@ -48,6 +49,38 @@ pub(crate) const ORPHANED: &str = "orphaned";
+ /// Attachments directory name under the export root.
+ pub(crate) const ATTACHMENTS_DIR: &str = "attachments";
  
 +#[derive(Default)]
 +struct ListedChat {
@@ -1003,10 +1075,40 @@ index 7d5aac3..b4d942f 100644
 +}
 +
  // MARK: Config
- /// Stores the application state and handles application lifecycle
+ /// Cached application state used during export.
  pub struct Config {
-@@ -274,41 +307,185 @@ impl Config {
-     ///   3) send those chat and handle IDs to the query context so they are included in the message table filters
+@@ -313,12 +346,19 @@ impl Config {
+             &chatroom_participants,
+         );
+ 
+-        eprintln!("  [4/5] Caching tapbacks...");
+-        let tapbacks = Message::tapbacks_by_target(data_source.db(), &data_source.capabilities)?;
+-
+-        eprintln!("  [5/5] Caching translations...");
+-        // Missing translation metadata means no messages need translation lookup.
+-        let translated_messages = Message::cache_translations(data_source.db()).unwrap_or_default();
++        let (tapbacks, translated_messages) = if options.list_contacts {
++            (HashMap::new(), HashSet::new())
++        } else {
++            eprintln!("  [4/5] Caching tapbacks...");
++            let tapbacks =
++                Message::tapbacks_by_target(data_source.db(), &data_source.capabilities)?;
++
++            eprintln!("  [5/5] Caching translations...");
++            // Missing translation metadata means no messages need translation lookup.
++            let translated_messages =
++                Message::cache_translations(data_source.db()).unwrap_or_default();
++            (tapbacks, translated_messages)
++        };
+         eprintln!("Cache built!");
+ 
+         Ok(Config {
+@@ -336,44 +376,186 @@ impl Config {
+     }
+ 
+     // MARK: Filters
+-    /// Resolve a comma-separated participant filter into chat and handle IDs.
++    /// Resolve participant filter groups into selected chat and handle IDs.
      pub(crate) fn resolve_filtered_handles(&mut self) {
          if let Some(conversation_filter) = &self.options.conversation_filter {
 -            let parsed_handle_filter = conversation_filter.split(',').collect::<Vec<&str>>();
@@ -1014,30 +1116,36 @@ index 7d5aac3..b4d942f 100644
 +            let mut all_included_chatrooms: BTreeSet<i32> = BTreeSet::new();
 +            let mut all_included_handles: BTreeSet<i32> = BTreeSet::new();
 +
-+            for group in groups {
++            for raw_group in groups {
++                let group = raw_group.trim().trim_matches('"');
 +                let parsed_handle_filter = group.split(',').collect::<Vec<&str>>();
 +                let mut current_group_included_handles: BTreeSet<i32> = BTreeSet::new();
 +                let mut filter_to_handles: HashMap<String, BTreeSet<i32>> = HashMap::new();
 +                let mut unresolved_filter_strings: BTreeSet<String> = BTreeSet::new();
 +
 +                for included_name_filter_str_raw in &parsed_handle_filter {
-+                    let included_name_filter_str = included_name_filter_str_raw.trim();
++                    let included_name_filter_str =
++                        included_name_filter_str_raw.trim().trim_matches('"');
 +                    if included_name_filter_str.is_empty() {
-+                        continue;
-+                    }
-+
-+                    let clean_filter = self.normalize_identifier(included_name_filter_str);
-+                    if filter_to_handles.contains_key(&clean_filter) {
 +                        continue;
 +                    }
  
 -            let mut included_chatrooms: BTreeSet<i32> = BTreeSet::new();
 -            let mut included_handles: BTreeSet<i32> = BTreeSet::new();
++                    let clean_filter = self.normalize_identifier(included_name_filter_str);
++                    if filter_to_handles.contains_key(&clean_filter) {
++                        continue;
++                    }
++
 +                    let mut found_match_for_current_filter_in_handles = false;
 +
 +                    for handle_name in self.participants.values() {
 +                        let clean_handle = self.normalize_identifier(&handle_name.details);
++                        let address_matches = handle_name.addresses.iter().any(|address| {
++                            self.identifiers_match(&clean_filter, &self.normalize_identifier(address))
++                        });
 +                        if self.identifiers_match(&clean_filter, &clean_handle)
++                            || address_matches
 +                            || handle_name.contains(included_name_filter_str)
 +                        {
 +                            for handle_id in &handle_name.handle_ids {
@@ -1051,7 +1159,7 @@ index 7d5aac3..b4d942f 100644
 +                        }
 +                    }
  
--            // First: Scan the list of participants for included handle IDs
+-            // First, resolve matching participant names to handle IDs.
 -            self.participants.iter().for_each(|(_, handle_name)| {
 -                for included_name in &parsed_handle_filter {
 -                    if handle_name.contains(included_name) {
@@ -1062,40 +1170,42 @@ index 7d5aac3..b4d942f 100644
                  }
 -            });
  
--            // Second: scan the list of chatrooms for IDs that contain the selected participants
+-            // Then include chats that contain any selected handle.
 -            self.chatroom_participants
 -                .iter()
 -                .for_each(|(chat_id, participants)| {
 -                    if !participants.is_disjoint(&included_handles) {
 -                        included_chatrooms.insert(*chat_id);
-+                if parsed_handle_filter.is_empty()
-+                    || parsed_handle_filter.iter().all(|f| f.trim().is_empty())
-+                {
++                let non_empty_filters: Vec<&str> = parsed_handle_filter
++                    .iter()
++                    .map(|f| f.trim().trim_matches('"'))
++                    .filter(|f| !f.is_empty())
++                    .collect();
++                let non_empty_filter_count = non_empty_filters.len();
++
++                if non_empty_filter_count == 0 {
 +                    continue;
 +                }
 +
-+                if parsed_handle_filter.len() > 1 && !unresolved_filter_strings.is_empty() {
++                if non_empty_filter_count > 1 && !unresolved_filter_strings.is_empty() {
 +                    continue;
 +                }
 +
 +                for (chat_id, chat_participants) in &self.chatroom_participants {
-+                    let non_empty_filter_count = parsed_handle_filter
++                    let distinct_chat_participants = chat_participants
 +                        .iter()
-+                        .filter(|f| !f.trim().is_empty())
-+                        .count();
++                        .map(|handle_id| match self.real_participants.get(handle_id) {
++                            Some(group) => Participant::Group(*group),
++                            None => Participant::Handle(*handle_id),
++                        })
++                        .collect::<BTreeSet<Participant>>()
++                        .len();
 +
 +                    if non_empty_filter_count == 1 {
-+                        let dm_filter_str_raw = parsed_handle_filter
-+                            .iter()
-+                            .find(|s| !s.trim().is_empty())
-+                            .map_or("", |s| s.trim());
-+                        if dm_filter_str_raw.is_empty() {
-+                            continue;
-+                        }
-+
++                        let dm_filter_str_raw = non_empty_filters[0];
 +                        let dm_filter_clean = self.normalize_identifier(dm_filter_str_raw);
 +
-+                        if chat_participants.len() == 1 {
++                        if distinct_chat_participants == 1 {
 +                            let mut matched_dm = false;
 +                            if let Some(handles_for_filter) =
 +                                filter_to_handles.get(&dm_filter_clean)
@@ -1119,23 +1229,19 @@ index 7d5aac3..b4d942f 100644
 +                                }
 +                            }
 +                        }
-+                    } else if chat_participants.len() == non_empty_filter_count
++                    } else if distinct_chat_participants == non_empty_filter_count
 +                        && chat_participants.is_subset(&current_group_included_handles)
 +                    {
-+                        let mut group_filters_represented_in_chat = true;
-+                        if !filter_to_handles.is_empty() {
-+                            for handles_for_one_filter in filter_to_handles.values() {
-+                                if chat_participants
-+                                    .intersection(handles_for_one_filter)
-+                                    .next()
-+                                    .is_none()
-+                                {
-+                                    group_filters_represented_in_chat = false;
-+                                    break;
-+                                }
++                        let mut group_filters_represented_in_chat = !filter_to_handles.is_empty();
++                        for handles_for_one_filter in filter_to_handles.values() {
++                            if chat_participants
++                                .intersection(handles_for_one_filter)
++                                .next()
++                                .is_none()
++                            {
++                                group_filters_represented_in_chat = false;
++                                break;
 +                            }
-+                        } else if non_empty_filter_count > 0 {
-+                            group_filters_represented_in_chat = false;
 +                        }
 +
 +                        if group_filters_represented_in_chat {
@@ -1156,13 +1262,7 @@ index 7d5aac3..b4d942f 100644
              self.options
                  .query_context
 -                .set_selected_chat_ids(included_chatrooms);
-+                .set_selected_chat_ids(all_included_chatrooms.clone());
-+
-+            if all_included_chatrooms.is_empty() {
-+                eprintln!("No chatrooms were found with the supplied contacts.");
-+                println!("No chatrooms were found with the supplied contacts.");
-+                std::process::exit(0);
-+            }
++                .set_selected_chat_ids(all_included_chatrooms);
  
              self.log_filtered_handles_and_chats();
          }
@@ -1206,19 +1306,36 @@ index 7d5aac3..b4d942f 100644
 +        false
 +    }
 +
-     /// If we set some filtered chatrooms, emit how many will be included in the export
+     /// Log the number of handles and chats selected by the participant filter.
      fn log_filtered_handles_and_chats(&self) {
          if let (Some(selected_handle_ids), Some(selected_chat_ids)) = (
-@@ -529,6 +706,8 @@ impl Config {
+@@ -651,18 +833,19 @@ impl Config {
+     }
+ 
+     // MARK: Startup
+-    /// Run diagnostics or export data, depending on the selected options.
++    /// Run diagnostics, list contacts, or export data, depending on the selected options.
      pub fn start(&self) -> Result<(), RuntimeError> {
          if self.options.diagnostic {
              self.run_diagnostic()?;
 +        } else if self.options.list_contacts {
 +            self.list_contacts_and_chats()?;
          } else if let Some(export_type) = &self.options.export_type {
-             // Ensure that if we want to filter on things, we have stuff to filter for
-             if let Some(filters) = &self.options.conversation_filter
-@@ -572,6 +751,242 @@ impl Config {
+-            if let Some(filters) = &self.options.conversation_filter
++            if self.options.conversation_filter.is_some()
+                 && self.options.query_context.selected_chat_ids.is_none()
+-                && self.options.query_context.selected_handle_ids.is_none()
+             {
+-                return Err(RuntimeError::InvalidOptions(format!(
+-                    "Selected filter `{filters}` does not match any participants!"
+-                )));
++                eprintln!("No chatrooms were found with the supplied contacts.");
++                println!("No chatrooms were found with the supplied contacts.");
++                return Ok(());
+             }
+ 
+             // Ensure the path we want to export to exists
+@@ -698,6 +881,249 @@ impl Config {
          Ok(())
      }
  
@@ -1232,7 +1349,6 @@ index 7d5aac3..b4d942f 100644
 +            FROM chat_message_join
 +            JOIN message ON chat_message_join.message_id = message.ROWID
 +            WHERE chat_message_join.chat_id IS NOT NULL
-+            ORDER BY message.date
 +        ";
 +
 +        let mut stmt = self
@@ -1263,20 +1379,28 @@ index 7d5aac3..b4d942f 100644
 +                .get(&chat_id)
 +                .copied()
 +                .unwrap_or(chat_id);
++            let representative_chat = self
++                .chat_representatives
++                .get(&chat_id)
++                .and_then(|rep_id| self.chatrooms.get(rep_id))
++                .unwrap_or(chatroom);
 +            let entry = listed_chats.entry(deduped_chat_id).or_default();
 +
 +            entry.chat_ids.insert(chat_id);
 +            entry.record_message(message_id, message_date);
 +
 +            if entry.display_name.is_none() {
-+                entry.display_name = chatroom.display_name().map(str::to_string);
++                entry.display_name = representative_chat
++                    .display_name()
++                    .or_else(|| chatroom.display_name())
++                    .map(str::to_string);
 +            }
 +            if entry
 +                .chat_identifier
 +                .as_ref()
-+                .map_or(true, |identifier| identifier.is_empty())
++                .is_none_or(String::is_empty)
 +            {
-+                entry.chat_identifier = Some(chatroom.chat_identifier.clone());
++                entry.chat_identifier = Some(representative_chat.chat_identifier.clone());
 +            }
 +
 +            if let Some(participants) = self.chatroom_participants.get(&chat_id) {
@@ -1365,7 +1489,7 @@ index 7d5aac3..b4d942f 100644
 +            || chat
 +                .chat_identifier
 +                .as_deref()
-+                .map_or(false, |identifier| identifier.starts_with("chat"))
++                .is_some_and(|identifier| identifier.starts_with("chat"))
 +    }
 +
 +    fn list_contact_identifier(&self, chat: &ListedChat) -> String {
@@ -1441,9 +1565,9 @@ index 7d5aac3..b4d942f 100644
 +    }
 +
 +    fn format_list_date(&self, date: Option<i64>) -> String {
-+        date.and_then(|timestamp| get_local_time(timestamp, self.offset).ok())
-+            .map(|date| format_date(&date))
-+            .unwrap_or_else(|| String::from("Unknown"))
++        date.and_then(|timestamp| to_utc(timestamp).ok())
++            .map(|date| format_date(&date.with_timezone(&self.options.timezone)))
++            .unwrap_or_else(|| UNKNOWN.to_string())
 +    }
 +
 +    fn chat_ids_field(chat_ids: &BTreeSet<i32>) -> String {
@@ -1458,16 +1582,16 @@ index 7d5aac3..b4d942f 100644
 +        value.replace(['|', '\n', '\r'], " ").trim().to_string()
 +    }
 +
-     /// Determine who sent a message
+     /// Resolve the display name for a message sender.
      pub fn who<'a, 'b: 'a>(
          &'a self,
-@@ -1007,6 +1422,50 @@ mod filename_tests {
+@@ -1596,26 +2022,72 @@ mod directory_tests {
      }
  }
  
 +#[cfg(test)]
 +mod list_contacts_tests {
-+    use std::collections::HashSet;
++    use std::collections::{BTreeSet, HashSet};
 +
 +    use crate::{
 +        Config, Options,
@@ -1489,10 +1613,11 @@ index 7d5aac3..b4d942f 100644
 +                full: "Taylor".to_string(),
 +                details: "+15556667777".to_string(),
 +                handle_ids: HashSet::new(),
++                addresses: BTreeSet::from(["+15556667777".to_string()]),
 +            },
 +        );
 +        app.participants
-+            .insert(11, Name::from_details("mom@example.com"));
++            .insert(11, Name::fake_name("mom@example.com"));
 +
 +        let mut chat = ListedChat::default();
 +        chat.participant_ids.insert(10);
@@ -1510,5 +1635,162 @@ index 7d5aac3..b4d942f 100644
 +}
 +
  #[cfg(test)]
- mod who_tests {
+ mod chat_filter_tests {
+     use std::collections::BTreeSet;
+ 
      use crate::{
+         Config, Options,
+-        app::{contacts::Name, error::RuntimeError, export_type::ExportType},
++        app::{contacts::Name, export_type::ExportType},
+     };
+ 
+     #[test]
+     fn can_generate_filter_string_multiple() {
+         let mut options = Options::fake_options(ExportType::Html);
+-        options.conversation_filter = Some(String::from("Person 10,Person 11,Person 12"));
++        options.conversation_filter =
++            Some(String::from("Person 10;\"Person 11,Person 12\""));
+ 
+         let mut app = Config::fake_app(options);
+ 
+         // Add some test data
+-        app.participants.insert(10, Name::fake_name("Person 10")); // Included
+-        app.participants.insert(11, Name::fake_name("Person 11")); // Included
+-        app.participants.insert(12, Name::fake_name("Person 12")); // Included
++        app.participants.insert(10, Name::fake_name("Person 10")); // Included DM
++        app.participants.insert(11, Name::fake_name("Person 11")); // Included Group
++        app.participants.insert(12, Name::fake_name("Person 12")); // Included Group
+         app.participants.insert(13, Name::fake_name("Person 13")); // Excluded
+ 
+         // Set the chatroom participant IDs
+@@ -1623,29 +2095,27 @@ mod chat_filter_tests {
+             participant.handle_ids.insert(*id);
+         }
+ 
+-        // Chatroom 1: Included
++        // Chatroom 1: Included (DM with Person 10)
+         app.chatroom_participants.insert(1, BTreeSet::from([10]));
+ 
+-        // Chatroom 2: Included
++        // Chatroom 2: Excluded (DM with Person 11, only requested in group)
+         app.chatroom_participants.insert(2, BTreeSet::from([11]));
+ 
+-        // Chatroom 3: Included
++        // Chatroom 3: Excluded (DM with Person 12, only requested in group)
+         app.chatroom_participants.insert(3, BTreeSet::from([12]));
+ 
+         // Chatroom 4: Excluded
+         app.chatroom_participants.insert(4, BTreeSet::from([13]));
+ 
+-        // Chatroom 5: Included
+-        let chatroom_5 = BTreeSet::from([10, 11]);
+-        app.chatroom_participants.insert(5, chatroom_5);
++        // Chatroom 5: Included (Exact group with Person 11 + Person 12)
++        app.chatroom_participants
++            .insert(5, BTreeSet::from([11, 12]));
+ 
+-        // Chatroom 6: Included
+-        // Even though this person is excluded, the above person is
+-        let chatroom_6 = BTreeSet::from([12, 13]);
+-        app.chatroom_participants.insert(6, chatroom_6);
++        // Chatroom 6: Excluded (Group with Person 12 + Person 13)
++        app.chatroom_participants
++            .insert(6, BTreeSet::from([12, 13]));
+ 
+         app.resolve_filtered_handles();
+-        // For the test, sort the output so it is always the same
+ 
+         assert_eq!(
+             app.options.query_context.selected_handle_ids,
+@@ -1653,7 +2123,7 @@ mod chat_filter_tests {
+         );
+         assert_eq!(
+             app.options.query_context.selected_chat_ids,
+-            Some(BTreeSet::from([1, 2, 3, 5, 6]))
++            Some(BTreeSet::from([1, 5]))
+         );
+     }
+ 
+@@ -1675,29 +2145,21 @@ mod chat_filter_tests {
+             participant.handle_ids.insert(*id);
+         }
+ 
+-        // Chatroom 1: Excluded
++        // Chatroom 1-3: Excluded
+         app.chatroom_participants.insert(1, BTreeSet::from([10]));
+-
+-        // Chatroom 2: Excluded
+         app.chatroom_participants.insert(2, BTreeSet::from([11]));
+-
+-        // Chatroom 3: Excluded
+         app.chatroom_participants.insert(3, BTreeSet::from([12]));
+ 
+-        // Chatroom 4: Included
++        // Chatroom 4: Included (DM with Person 13)
+         app.chatroom_participants.insert(4, BTreeSet::from([13]));
+ 
+-        // Chatroom 5: Excluded
+-        let chatroom_5 = BTreeSet::from([10, 11]);
+-        app.chatroom_participants.insert(5, chatroom_5);
+-
+-        // Chatroom 6: Included
+-        // Even though this person is excluded, the above person is
+-        let chatroom_6 = BTreeSet::from([12, 13]);
+-        app.chatroom_participants.insert(6, chatroom_6);
++        // Chatroom 5-6: Excluded (Group chats should not match a single-contact DM filter)
++        app.chatroom_participants
++            .insert(5, BTreeSet::from([10, 11]));
++        app.chatroom_participants
++            .insert(6, BTreeSet::from([12, 13]));
+ 
+         app.resolve_filtered_handles();
+-        // For the test, sort the output so it is always the same
+ 
+         assert_eq!(
+             app.options.query_context.selected_handle_ids,
+@@ -1705,7 +2167,7 @@ mod chat_filter_tests {
+         );
+         assert_eq!(
+             app.options.query_context.selected_chat_ids,
+-            Some(BTreeSet::from([4, 6]))
++            Some(BTreeSet::from([4]))
+         );
+     }
+ 
+@@ -1746,17 +2208,33 @@ mod chat_filter_tests {
+     }
+ 
+     #[test]
+-    fn unmatched_filter_errors_even_with_a_date_filter() {
++    fn unmatched_filter_returns_ok_without_exporting_even_when_handle_matches() {
+         let mut options = Options::fake_options(ExportType::Html);
+-        options.conversation_filter = Some(String::from("nobody@example.com"));
++        options.conversation_filter = Some(String::from("Person 13"));
+         options
+             .query_context
+             .set_start("2020-01-01", &options.timezone)
+             .unwrap();
++        let export_path = options.export_path.clone();
+ 
+         let mut app = Config::fake_app(options);
++        let mut person = Name::fake_name("Person 13");
++        person.handle_ids.insert(13);
++        app.participants.insert(13, person);
++        // Person 13 is only in a group chat, so DM filter matches handle 13 but 0 chatrooms.
++        app.chatroom_participants
++            .insert(6, BTreeSet::from([12, 13]));
++
+         app.resolve_filtered_handles();
+ 
+-        assert!(matches!(app.start(), Err(RuntimeError::InvalidOptions(_))));
++        assert!(app.options.query_context.selected_chat_ids.is_none());
++        assert!(app.start().is_ok());
++        assert!(
++            !export_path.exists()
++                || std::fs::read_dir(&export_path)
++                    .unwrap()
++                    .next()
++                    .is_none()
++        );
+     }
+ }

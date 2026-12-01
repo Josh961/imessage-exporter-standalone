@@ -1,9 +1,8 @@
 /*!
- The legacy/fallback simple `typedstream` parser.
+ Legacy text parser for `streamtyped` body blobs.
 
- Contains logic to parse text from `attributedBody`'s `typedstream` data.
-
- It is called `streamtyped` because that is the header string contained in the data.
+ This parser extracts plain text from `attributedBody` when the full
+ typedstream deserializer cannot reconstruct the attributed string.
 */
 
 use crate::error::streamtyped::StreamTypedError;
@@ -18,7 +17,7 @@ const START_PATTERN: [u8; 2] = [0x0001, 0x002b];
 /// - <https://www.compart.com/en/unicode/U+0084>
 const END_PATTERN: [u8; 2] = [0x0086, 0x0084];
 
-/// Parse the body [text](crate::tables::messages::message::Message::text) from a known type of `typedstream` `attributedBody` file.
+/// Parse plain body [text](crate::tables::messages::Message::text) from a `streamtyped` `attributedBody` blob.
 ///
 /// `attributedBody` `typedstream` data looks like:
 ///
@@ -28,10 +27,9 @@ const END_PATTERN: [u8; 2] = [0x0086, 0x0084];
 ///
 /// In that example, the returned body text would be `"Example message"`.
 ///
-/// ## Legacy parsing
+/// ## Parser scope
 ///
-/// If the `typedstream` data cannot be deserialized, we fall back to this legacy string parsing algorithm that
-/// only supports unstyled text.
+/// This string parser only supports unstyled text.
 ///
 /// If the message has attachments, there will be one [`U+FFFC`](https://www.compart.com/en/unicode/U+FFFC) character
 /// for each attachment and one [`U+FFFD`](https://www.compart.com/en/unicode/U+FFFD) for app messages that we need
@@ -45,15 +43,15 @@ const END_PATTERN: [u8; 2] = [0x0086, 0x0084];
 /// let message_text = "\u{FFFC}Check out this photo!";
 /// ```
 ///
-/// Will have a `body()` of:
+/// produces fallback body components like:
 ///
 /// ```
-/// use imessage_database::message_types::text_effects::TextEffect;
-/// use imessage_database::tables::messages::{models::{TextAttributes, BubbleComponent, AttachmentMeta}};
-///  
+/// use imessage_database::message_types::text_effects::text_effect::TextEffect;
+/// use imessage_database::tables::messages::{models::{AttributedRange, BubbleComponent, AttachmentMeta}};
+///
 /// let result = vec![
-///     BubbleComponent::Attachment(AttachmentMeta::default()),
-///     BubbleComponent::Text(vec![TextAttributes::new(3, 24, vec![TextEffect::Default])]),
+///     BubbleComponent::Run(vec![AttributedRange::attachment(0, 3, AttachmentMeta::default())]),
+///     BubbleComponent::Run(vec![AttributedRange::text(3, 24, vec![TextEffect::Default])]),
 /// ];
 /// ```
 pub fn parse(mut stream: Vec<u8>) -> Result<String, StreamTypedError> {
@@ -90,18 +88,16 @@ pub fn parse(mut stream: Vec<u8>) -> Result<String, StreamTypedError> {
     match String::from_utf8(stream)
         .map_err(|non_utf8| String::from_utf8_lossy(non_utf8.as_bytes()).into_owned())
     {
-        // If the bytes are valid unicode, only one char prefixes the actual message
+        // Valid UTF-8 bodies carry one non-text prefix character.
         // ['\u{6}', 'T', ...] where `T` is the first real char
-        // The prefix char is not always the same
         Ok(string) => drop_chars(1, string),
-        // If the bytes are not valid unicode, 3 chars prefix the actual message
+        // Lossy-decoded bodies carry three replacement/prefix characters.
         // ['�', '�', '\0', 'T', ...] where `T` is the first real char
-        // The prefix chars are not always the same
         Err(string) => drop_chars(3, string),
     }
 }
 
-/// Drop `offset` chars from the front of a String
+/// Drop `offset` chars from the front of a string.
 fn drop_chars(offset: usize, mut string: String) -> Result<String, StreamTypedError> {
     // Find the index of the specified character offset
     let (position, _) = string
@@ -125,34 +121,24 @@ mod tests {
 
     #[test]
     fn test_parse_text_clean() {
-        let plist_path = current_dir()
-            .unwrap()
-            .as_path()
-            .join("test_data/typedstream/AttributedBodyTextOnly");
-        let mut file = File::open(plist_path).unwrap();
-        let mut bytes = vec![];
-        file.read_to_end(&mut bytes).unwrap();
-        let parsed = parse(bytes).unwrap();
+        let cases = [
+            ("plain text", "AttributedBodyTextOnly", "Noter test"),
+            ("text with a space", "AttributedBodyTextOnly2", "Test 3"),
+            ("url", "URL", "https://github.com/ReagentX/Logria"),
+        ];
+        for (label, fixture, expected) in cases {
+            let plist_path = current_dir()
+                .unwrap()
+                .as_path()
+                .join("test_data/typedstream")
+                .join(fixture);
+            let mut file = File::open(plist_path).unwrap();
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes).unwrap();
+            let parsed = parse(bytes).unwrap();
 
-        let expected = "Noter test".to_string();
-
-        assert_eq!(parsed, expected);
-    }
-
-    #[test]
-    fn test_parse_text_space() {
-        let plist_path = current_dir()
-            .unwrap()
-            .as_path()
-            .join("test_data/typedstream/AttributedBodyTextOnly2");
-        let mut file = File::open(plist_path).unwrap();
-        let mut bytes = vec![];
-        file.read_to_end(&mut bytes).unwrap();
-        let parsed = parse(bytes).unwrap();
-
-        let expected = "Test 3".to_string();
-
-        assert_eq!(parsed, expected);
+            assert_eq!(parsed, expected, "{label}");
+        }
     }
 
     #[test]
@@ -167,22 +153,6 @@ mod tests {
         let parsed = parse(bytes).unwrap();
 
         let expected = "𝖍𝖊𝖑𝖑𝖔 𝖜𝖔𝖗𝖑𝖉".to_string();
-
-        assert_eq!(parsed, expected);
-    }
-
-    #[test]
-    fn test_parse_text_url() {
-        let plist_path = current_dir()
-            .unwrap()
-            .as_path()
-            .join("test_data/typedstream/URL");
-        let mut file = File::open(plist_path).unwrap();
-        let mut bytes = vec![];
-        file.read_to_end(&mut bytes).unwrap();
-        let parsed = parse(bytes).unwrap();
-
-        let expected = "https://github.com/ReagentX/Logria".to_string();
 
         assert_eq!(parsed, expected);
     }
@@ -301,22 +271,6 @@ mod tests {
         let expected = "A single ChatGPT instance takes 5MW of power to run";
 
         assert_eq!(parsed, expected);
-    }
-
-    #[test]
-    fn test_can_drop_chars() {
-        assert_eq!(
-            drop_chars(1, String::from("Hello world")).unwrap(),
-            String::from("ello world")
-        );
-    }
-
-    #[test]
-    fn test_can_drop_chars_none() {
-        assert_eq!(
-            drop_chars(0, String::from("Hello world")).unwrap(),
-            String::from("Hello world")
-        );
     }
 
     #[test]

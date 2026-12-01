@@ -277,9 +277,13 @@ async function main() {
   const cloneDir = fs.mkdtempSync(path.join(os.tmpdir(), 'imessage-exporter-upstream-'));
 
   try {
-    run('git', ['clone', '--depth', '1', '--branch', tag, upstreamRepo, cloneDir], {
-      stdio: 'inherit',
-    });
+    run(
+      'git',
+      ['-c', 'core.autocrlf=false', 'clone', '--depth', '1', '--branch', tag, upstreamRepo, cloneDir],
+      {
+        stdio: 'inherit',
+      },
+    );
     const commit = run('git', ['rev-parse', 'HEAD'], { cwd: cloneDir, log: false }).trim();
     const patches = getPatchFiles().map((patch) => path.relative(repoRoot, patch));
 

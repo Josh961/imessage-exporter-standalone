@@ -1,0 +1,26 @@
+* text=auto eol=lf
+*.patch text eol=lf
+*.txt text eol=lf
+*.html text eol=lf
+*.svg text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.css text eol=lf
+*.db binary
+*.bin binary
+*.heic binary
+*.png binary
+*.jpeg binary
+*.jpg binary
+*.exe binary
+electron-app/resources/** binary
+exporter-cli/imessage-database/test_data/** binary
+exporter-cli/imessage-database/test_data/**/*.ascii text eol=lf
+exporter-cli/imessage-database/test_data/**/*.svg text eol=lf

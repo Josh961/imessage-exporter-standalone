@@ -19,7 +19,7 @@ On Windows:
 Use an explicit upstream tag when you want a pinned update:
 
 ```bash
-./sync-cli 4.1.0
+./sync-cli 5.0.1
 ```
 
 The sync command:
@@ -44,7 +44,7 @@ The Electron app depends on these fork-only CLI behaviors:
 
 - `--list-contacts` prints machine-readable chat rows:
   - `CONTACT|contact_id|message_count|first_date|last_date|chat_ids|display_name`
-  - `GROUP|name|message_count|first_date|last_date|participants|chat_ids`
+  - `GROUP|name|message_count|first_date|last_date|participants|chat_ids|participant_handles`
 - GUI exports pass list-contact `chat_ids` back to the CLI via `--chat-ids`, so selected rows export by exact `chat.ROWID` instead of re-matching names or phone numbers
 - export progress emits stdout lines prefixed with `PROGRESS_JSON: `
 - `--skip-videos` leaves video attachments out of the export; the app always passes it because the My Forever Books importer cannot use videos and they dominate upload size

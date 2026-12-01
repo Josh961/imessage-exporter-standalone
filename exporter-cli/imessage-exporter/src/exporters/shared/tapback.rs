@@ -1,10 +1,9 @@
 use imessage_database::{
-    error::table::TableError,
     message_types::variants::{Tapback, TapbackAction, Variant},
     tables::{attachment::Attachment, messages::Message},
 };
 
-use crate::app::runtime::Config;
+use crate::app::{error::RuntimeError, runtime::Config};
 
 /// Format-agnostic shape for tapback rendering. The `payload` carried by
 /// [`Sticker`] is generic so each exporter can use its own pre-rendered type.
@@ -36,8 +35,8 @@ pub enum TapbackKind<'a, S> {
 pub(crate) fn resolve_tapback<'a, S>(
     msg: &'a Message,
     config: &'a Config,
-    sticker_renderer: impl FnOnce(&mut Attachment) -> S,
-) -> Result<Option<TapbackKind<'a, S>>, TableError> {
+    sticker_renderer: impl FnOnce(&Attachment) -> S,
+) -> Result<Option<TapbackKind<'a, S>>, RuntimeError> {
     let Variant::Tapback(_, action, tapback) = msg.variant() else {
         unreachable!(
             "resolve_tapback called with non-Tapback variant: {:?}",
@@ -50,8 +49,12 @@ pub(crate) fn resolve_tapback<'a, S>(
     let who = config.who(msg.handle_id, msg.is_from_me(), &msg.destination_caller_id);
     let kind = match tapback {
         Tapback::Sticker => {
-            let mut paths = Attachment::from_message(config.data_source.db(), msg)?;
-            match paths.get_mut(0) {
+            let paths = Attachment::from_message(
+                config.data_source.db(),
+                msg,
+                &config.data_source.capabilities,
+            )?;
+            match paths.first() {
                 Some(sticker) => TapbackKind::Sticker {
                     payload: sticker_renderer(sticker),
                     who,

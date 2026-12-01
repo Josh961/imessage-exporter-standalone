@@ -40,7 +40,7 @@ const requiredChecks = [
     ],
   },
   {
-    file: 'exporter-cli/imessage-exporter/src/app/compatibility/attachment_manager.rs',
+    file: 'exporter-cli/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs',
     labels: [['skip videos attachment gate', 'skip_videos']],
   },
   {

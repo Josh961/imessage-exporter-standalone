@@ -1,66 +1,81 @@
 /*!
- This module represents common (but not all) columns in the `attachment` table.
+ Attachment table rows and attachment file path helpers.
 */
 
 use plist::Value;
-use rusqlite::{CachedStatement, Connection, Error, Result, Row};
+use rusqlite::{Connection, Error, Result, Row};
 use sha1::{Digest, Sha1};
 
-use std::{
-    borrow::Cow,
-    fmt::Write,
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::{borrow::Cow, fs::File, io::Read, path::Path};
 
 use crate::{
     error::{attachment::AttachmentError, table::TableError},
     message_types::sticker::{StickerDecoration, StickerEffect, StickerSource, get_sticker_effect},
     tables::{
+        capabilities::Capabilities,
         diagnostic::AttachmentDiagnostic,
         messages::Message,
-        table::{ATTACHMENT, ATTRIBUTION_INFO, STICKER_USER_INFO, Table},
+        table::{
+            ATTACHMENT, ATTRIBUTION_INFO, CHAT_MESSAGE_JOIN, MESSAGE, MESSAGE_ATTACHMENT_JOIN,
+            STICKER_USER_INFO, Table, open_blob,
+        },
     },
     util::{
-        dates::TIMESTAMP_FACTOR, dirs::home, platform::Platform, plist::plist_as_dictionary,
-        query_context::QueryContext, size::format_file_size,
+        bundle_id::parse_balloon_bundle_id,
+        dirs::expand_home,
+        platform::Platform,
+        plist::{get_owned_string_from_dict, get_value_from_dict, plist_as_dictionary},
+        query_context::QueryContext,
+        size::format_file_size,
     },
 };
 
 // MARK: Constants
-/// The default root directory for iMessage database files, which is replaced with the custom attachment root if provided
+/// Default macOS Messages root used by attachment paths.
 pub const DEFAULT_MESSAGES_ROOT: &str = "~/Library/Messages";
 /// Alternate root directory used by a jailbroken iOS device's `sms.db`
 ///
 /// The `sms.db` database uses the same schema and path conventions as a macOS `chat.db`,
 /// but attachment paths are rooted under `~/Library/SMS` instead of `~/Library/Messages`.
 pub const DEFAULT_SMS_ROOT: &str = "~/Library/SMS";
-/// The default root directory for iMessage attachment data
+/// Default macOS attachment root.
 pub const DEFAULT_ATTACHMENT_ROOT: &str = "~/Library/Messages/Attachments";
-/// The default root directory for iMessage sticker cache data
+/// Default macOS sticker cache root.
 pub const DEFAULT_STICKER_CACHE_ROOT: &str = "~/Library/Messages/StickerCache";
-const COLS: &str = "a.rowid, a.filename, a.uti, a.mime_type, a.transfer_name, a.total_bytes, a.is_sticker, a.hide_attachment, a.emoji_image_short_description";
+/// Recognized `attachment` columns in canonical projection order.
+pub(crate) const ATTACHMENT_COLUMNS: [&str; 10] = [
+    "rowid",
+    "guid",
+    "filename",
+    "uti",
+    "mime_type",
+    "transfer_name",
+    "total_bytes",
+    "is_sticker",
+    "hide_attachment",
+    "emoji_image_short_description",
+];
 
 // MARK: MediaType
 /// Represents the [MIME type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_Types) of a message's attachment data
 ///
-/// The interior `str` contains the subtype, i.e. `x-m4a` for `audio/x-m4a`
+/// The borrowed string stores the subtype for known categories, e.g. `x-m4a`
+/// for `audio/x-m4a`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MediaType<'a> {
-    /// Image MIME type, such as `"image/png"` or `"image/jpeg"`
+    /// Image MIME type, such as `"image/png"` or `"image/jpeg"`.
     Image(&'a str),
-    /// Video MIME type, such as `"video/mp4"` or `"video/quicktime"`
+    /// Video MIME type, such as `"video/mp4"` or `"video/quicktime"`.
     Video(&'a str),
-    /// Audio MIME type, such as `"audio/mp3"` or `"audio/x-m4a`"
+    /// Audio MIME type, such as `"audio/mp3"` or `"audio/x-m4a"`.
     Audio(&'a str),
-    /// Text MIME type, such as `"text/plain"` or `"text/html"`
+    /// Text MIME type, such as `"text/plain"` or `"text/html"`.
     Text(&'a str),
-    /// Application MIME type, such as `"application/pdf"` or `"application/json"`
+    /// Application MIME type, such as `"application/pdf"` or `"application/json"`.
     Application(&'a str),
-    /// Other MIME types that don't fit the standard categories
+    /// Other MIME type stored as the complete MIME string.
     Other(&'a str),
-    /// Unknown MIME type when the type could not be determined
+    /// MIME type could not be determined.
     Unknown,
 }
 
@@ -88,29 +103,72 @@ impl MediaType<'_> {
     }
 }
 
-/// Represents a single row in the `attachment` table.
+// MARK: AttachmentAttribution
+/// Attribution metadata parsed from the [`ATTRIBUTION_INFO`] column.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AttachmentAttribution {
+    /// Bundle ID stored under `bundle-id`.
+    pub bundle_id: String,
+    /// Display name stored under `name`.
+    pub name: Option<String>,
+    /// App Store ID stored under `adam-id`.
+    pub adam_id: Option<i64>,
+}
+
+impl AttachmentAttribution {
+    /// Parse an attribution from a deserialized [`ATTRIBUTION_INFO`] property list.
+    ///
+    /// Returns `None` unless the root is a dictionary containing a non-empty
+    /// string under `bundle-id`.
+    #[must_use]
+    pub fn from_plist(payload: &Value) -> Option<Self> {
+        Some(Self {
+            bundle_id: get_owned_string_from_dict(payload, "bundle-id")?,
+            name: get_owned_string_from_dict(payload, "name"),
+            adam_id: get_value_from_dict(payload, "adam-id").and_then(Value::as_signed_integer),
+        })
+    }
+
+    /// Return the stored bundle ID when it contains no `:` separators;
+    /// otherwise, return its third `:`-delimited component.
+    #[must_use]
+    pub fn app_bundle_id(&self) -> Option<&str> {
+        parse_balloon_bundle_id(Some(&self.bundle_id))
+    }
+
+    /// Whether the app bundle ID identifies the Messages drawing board.
+    #[must_use]
+    pub fn is_drawing(&self) -> bool {
+        self.app_bundle_id() == Some("com.apple.PaperKit.MessagesDrawingBoard")
+    }
+}
+
+/// Row from the `attachment` table.
 #[derive(Debug)]
 pub struct Attachment {
-    /// The unique identifier for the attachment in the database
+    /// Attachment row ID.
     pub rowid: i32,
-    /// The path to the file on disk
+    /// The attachment's GUID. Matches the `__kIMFileTransferGUIDAttributeName`
+    /// carried on the message body's attachment ranges, letting the exporter
+    /// pair a body placeholder with its resolved attachment by identity rather
+    /// than by position.
+    pub guid: Option<String>,
+    /// Path to the file on disk as stored in the database.
     pub filename: Option<String>,
-    /// The [Uniform Type Identifier](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/understanding_utis/understand_utis_intro/understand_utis_intro.html)
+    /// The [Uniform Type Identifier](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/understanding_utis/understand_utis_intro/understand_utis_intro.html).
     pub uti: Option<String>,
-    /// String representation of the file's MIME type
+    /// MIME type string.
     pub mime_type: Option<String>,
-    /// The name of the file when sent or received
+    /// Original transfer filename.
     pub transfer_name: Option<String>,
-    /// The total amount of data transferred over the network (not necessarily the size of the file)
+    /// Total bytes recorded by Messages.
     pub total_bytes: i64,
-    /// `true` if the attachment was a sticker, else `false`
+    /// `true` when the attachment is a sticker.
     pub is_sticker: bool,
-    /// Flag indicating whether the attachment should be hidden in the UI
+    /// Messages UI hide flag.
     pub hide_attachment: i32,
-    /// The prompt used to generate a Genmoji
+    /// Prompt used to generate a Genmoji.
     pub emoji_description: Option<String>,
-    /// Auxiliary data to denote that an attachment has been copied
-    pub copied_path: Option<PathBuf>,
 }
 
 // MARK: Table
@@ -118,6 +176,7 @@ impl Table for Attachment {
     fn from_row(row: &Row) -> Result<Attachment> {
         Ok(Attachment {
             rowid: row.get("rowid")?,
+            guid: row.get("guid").unwrap_or(None),
             filename: row.get("filename").unwrap_or(None),
             uti: row.get("uti").unwrap_or(None),
             mime_type: row.get("mime_type").unwrap_or(None),
@@ -126,42 +185,44 @@ impl Table for Attachment {
             is_sticker: row.get("is_sticker").unwrap_or(false),
             hide_attachment: row.get("hide_attachment").unwrap_or(0),
             emoji_description: row.get("emoji_image_short_description").unwrap_or(None),
-            copied_path: None,
         })
-    }
-
-    fn get(db: &'_ Connection) -> Result<CachedStatement<'_>, TableError> {
-        Ok(db.prepare_cached(&format!("SELECT * from {ATTACHMENT}"))?)
     }
 }
 
 // MARK: Impl
 impl Attachment {
-    /// Gets a Vector of attachments associated with a single message
+    /// Load attachments associated with one message.
     ///
-    /// The order of the attachments aligns with the order of the [`BubbleComponent::Attachment`](crate::tables::messages::models::BubbleComponent::Attachment)s in the message's [`attributed_body()`](crate::tables::messages::message::Message::attributed_body).
-    pub fn from_message(db: &Connection, msg: &Message) -> Result<Vec<Attachment>, TableError> {
+    /// Rows are returned in the `message_attachment_join` table's order, which is
+    /// not guaranteed to align with the order of the attachment
+    /// [`AttributedRange`](crate::tables::messages::models::AttributedRange)s
+    /// (those whose [`attachment`](crate::tables::messages::models::AttributedRange::attachment)
+    /// is `Some`) in the message's parsed
+    /// [`components`](crate::tables::messages::Message::components).
+    /// Callers pairing body ranges to rows should match on the file-transfer GUID
+    /// rather than relying on position.
+    pub fn from_message(
+        db: &Connection,
+        msg: &Message,
+        capabilities: &Capabilities,
+    ) -> Result<Vec<Attachment>, TableError> {
         let mut out_l = vec![];
         if msg.has_attachments() {
-            let mut statement = db
-                .prepare_cached(&format!(
-                    "
-                        SELECT {COLS}
-                        FROM message_attachment_join j 
-                        LEFT JOIN {ATTACHMENT} a ON j.attachment_id = a.ROWID
-                        WHERE j.message_id = ?1
-                    ",
-                ))
-                .or_else(|_| {
-                    db.prepare_cached(&format!(
-                        "
-                            SELECT *
-                            FROM message_attachment_join j 
-                            LEFT JOIN {ATTACHMENT} a ON j.attachment_id = a.ROWID
-                            WHERE j.message_id = ?1
-                        ",
-                    ))
-                })?;
+            let projection = capabilities
+                .attachment_columns()
+                .iter()
+                .map(|column| format!("a.{column}"))
+                .collect::<Vec<String>>()
+                .join(", ");
+
+            let mut statement = db.prepare_cached(&format!(
+                "
+                    SELECT {projection}
+                    FROM {MESSAGE_ATTACHMENT_JOIN} j
+                    LEFT JOIN {ATTACHMENT} a ON j.attachment_id = a.ROWID
+                    WHERE j.message_id = ?1
+                ",
+            ))?;
 
             for attachment in Attachment::rows(&mut statement, [msg.rowid])? {
                 out_l.push(attachment?);
@@ -170,7 +231,7 @@ impl Attachment {
         Ok(out_l)
     }
 
-    /// Get the media type of an attachment
+    /// Classify this attachment's MIME type.
     #[must_use]
     pub fn mime_type(&'_ self) -> MediaType<'_> {
         match &self.mime_type {
@@ -190,11 +251,9 @@ impl Attachment {
                 }
             }
             None => {
-                // Fallback to `uti` if the MIME type cannot be inferred
                 if let Some(uti) = &self.uti {
                     match uti.as_str() {
-                        // This type is for audio messages, which are sent in `caf` format
-                        // https://developer.apple.com/library/archive/documentation/MusicAudio/Reference/CAFSpec/CAF_overview/CAF_overview.html
+                        // Audio messages are stored as Core Audio Format files.
                         "com.apple.coreaudio-format" => MediaType::Audio("x-caf; codecs=opus"),
                         _ => MediaType::Unknown,
                     }
@@ -205,7 +264,20 @@ impl Attachment {
         }
     }
 
-    /// Read the attachment from the disk into a vector of bytes in memory
+    /// `true` when this sticker's underlying file is animated: a HEIC
+    /// sequence (`image/heics`, `image/heic-sequence`) or a video
+    /// (`video/*`). Static stickers (HEIC, PNG, etc.) return `false`.
+    /// Renderer presentation decisions are the caller's concern.
+    #[must_use]
+    pub fn is_animated_sticker(&self) -> bool {
+        self.is_sticker
+            && matches!(
+                self.mime_type(),
+                MediaType::Image("heics" | "HEICS" | "heic-sequence") | MediaType::Video(_),
+            )
+    }
+
+    /// Read the attachment file into memory.
     ///
     /// `db_path` is the path to the root of the backup directory.
     /// This is the same path used by [`get_connection()`](crate::tables::table::get_connection).
@@ -229,7 +301,7 @@ impl Attachment {
         Ok(None)
     }
 
-    /// Determine the [`StickerEffect`] of a sticker message
+    /// Parse the [`StickerEffect`] for a sticker attachment.
     ///
     /// `db_path` is the path to the root of the backup directory.
     /// This is the same path used by [`get_connection()`](crate::tables::table::get_connection).
@@ -253,7 +325,7 @@ impl Attachment {
         Ok(Some(StickerEffect::default()))
     }
 
-    /// Get the path to an attachment, if it exists
+    /// Return the stored attachment path.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         match &self.filename {
@@ -262,7 +334,7 @@ impl Attachment {
         }
     }
 
-    /// Get the file name extension of an attachment, if it exists
+    /// Return the stored attachment path extension.
     #[must_use]
     pub fn extension(&self) -> Option<&str> {
         match self.path() {
@@ -274,65 +346,59 @@ impl Attachment {
         }
     }
 
-    /// Get a reasonable filename for an attachment
+    /// Return the transfer filename, falling back to the stored path.
     ///
-    /// If the [`transfer_name`](Self::transfer_name) field is populated, use that. If it is not present, fall back to the `filename` field.
+    /// [`transfer_name`](Self::transfer_name) is the display filename when present; [`filename`](Self::filename) is the
+    /// database path.
     #[must_use]
     pub fn filename(&self) -> Option<&str> {
         self.transfer_name.as_deref().or(self.filename.as_deref())
     }
 
-    /// Get a human readable file size for an attachment using [`format_file_size`]
+    /// Return [`total_bytes`](Self::total_bytes) as a human-readable size.
     #[must_use]
     pub fn file_size(&self) -> String {
         format_file_size(u64::try_from(self.total_bytes).unwrap_or(0))
     }
 
-    /// Get the total attachment bytes referenced in the table
+    /// Sum on-disk bytes for attachments the export would copy under this [`QueryContext`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TableError`] if the query fails.
     pub fn get_total_attachment_bytes(
         db: &Connection,
         context: &QueryContext,
     ) -> Result<u64, TableError> {
-        let mut bytes_query = if context.start.is_some() || context.end.is_some() {
-            let mut statement = format!("SELECT IFNULL(SUM(total_bytes), 0) FROM {ATTACHMENT} a");
-
-            statement.push_str(" WHERE ");
-            if let Some(start) = context.start {
-                let _ = write!(
-                    statement,
-                    "    a.created_date >= {}",
-                    start / TIMESTAMP_FACTOR
-                );
-            }
-            if let Some(end) = context.end {
-                if context.start.is_some() {
-                    statement.push_str(" AND ");
-                }
-                let _ = write!(
-                    statement,
-                    "    a.created_date <= {}",
-                    end / TIMESTAMP_FACTOR
-                );
-            }
-
-            db.prepare(&statement)?
+        let statement = if context.has_filters() {
+            format!(
+                "SELECT IFNULL(SUM(a.total_bytes), 0) FROM {ATTACHMENT} a \
+             WHERE a.ROWID IN ( \
+                 SELECT maj.attachment_id \
+                 FROM {MESSAGE_ATTACHMENT_JOIN} maj \
+                 JOIN {MESSAGE} m ON m.ROWID = maj.message_id \
+                 LEFT JOIN {CHAT_MESSAGE_JOIN} c ON c.message_id = m.ROWID \
+                 {} \
+             )",
+                Message::generate_filter_statement(context, false)
+            )
         } else {
-            db.prepare(&format!(
-                "SELECT IFNULL(SUM(total_bytes), 0) FROM {ATTACHMENT}"
-            ))?
+            format!("SELECT IFNULL(SUM(total_bytes), 0) FROM {ATTACHMENT}")
         };
+
+        let mut bytes_query = db.prepare(&statement)?;
         Ok(bytes_query
             .query_row([], |r| -> Result<i64> { r.get(0) })
             .map(|res: i64| u64::try_from(res).unwrap_or(0))?)
     }
 
-    /// Given a platform and database source, resolve the path for the current attachment
+    /// Resolve the on-disk path for this attachment.
     ///
     /// For macOS, `db_path` is unused. For iOS, `db_path` is the path to the root of the backup directory.
     /// This is the same path used by [`get_connection()`](crate::tables::table::get_connection).
     ///
-    /// On iOS, file names are derived from SHA-1 hash of `MediaDomain-` concatenated with the relative [`self.filename()`](Self::filename).
-    /// Between the domain and the path there is a dash. Read more [here](https://theapplewiki.com/index.php?title=ITunes_Backup).
+    /// On encrypted iOS backups, file names are derived from the SHA-1 hash of
+    /// `MediaDomain-` plus the relative [`filename`](Self::filename). Read more [here](https://theapplewiki.com/index.php?title=ITunes_Backup).
     ///
     /// Use the optional `custom_attachment_root` parameter when attachment data is stored under a
     /// different Messages root than the database expects. This replaces the leading Messages root,
@@ -369,7 +435,7 @@ impl Attachment {
         }
     }
 
-    /// Compute diagnostic data for the Attachments table
+    /// Compute diagnostic data for the `attachment` table.
     ///
     /// Counts the number of attachments that are missing, either because the path is missing from the
     /// table or the path does not point to a file.
@@ -381,7 +447,7 @@ impl Attachment {
     /// use imessage_database::tables::table::get_connection;
     /// use imessage_database::tables::attachment::Attachment;
     ///
-    /// let db_path = default_db_path();
+    /// let db_path = default_db_path().unwrap();
     /// let conn = get_connection(&db_path).unwrap();
     /// Attachment::run_diagnostic(&conn, &db_path, &Platform::macOS, None);
     /// ```
@@ -475,15 +541,12 @@ impl Attachment {
         }
     }
 
-    /// Generate a macOS path for an attachment
+    /// Resolve a macOS attachment path.
     fn gen_macos_attachment(path: &str) -> String {
-        if path.starts_with('~') {
-            return path.replacen('~', &home(), 1);
-        }
-        path.to_string()
+        expand_home(path).into_owned()
     }
 
-    /// Generate an iOS path for an attachment
+    /// Resolve an encrypted iOS backup attachment path.
     fn gen_ios_attachment(file_path: &str, db_path: &Path) -> Option<String> {
         let input = file_path.get(2..)?;
         let digest = Sha1::digest(format!("MediaDomain-{input}").as_bytes());
@@ -496,31 +559,37 @@ impl Attachment {
         Some(format!("{}/{directory}/{filename}", db_path.display()))
     }
 
-    /// Get an attachment's plist from the [`STICKER_USER_INFO`] BLOB column
+    /// Parse the [`STICKER_USER_INFO`] `BLOB` column as a property list.
     ///
-    /// Calling this hits the database, so it is expensive and should
-    /// only get invoked when needed.
+    /// Calling this reads a `BLOB` from the database.
     ///
     /// This column contains data used for sticker attachments.
     fn sticker_info(&self, db: &Connection) -> Option<Value> {
-        Value::from_reader(self.get_blob(db, ATTACHMENT, STICKER_USER_INFO, self.rowid.into())?)
-            .ok()
+        Value::from_reader(open_blob(
+            db,
+            ATTACHMENT,
+            STICKER_USER_INFO,
+            self.rowid.into(),
+        )?)
+        .ok()
     }
 
-    /// Get an attachment's plist from the [`ATTRIBUTION_INFO`] BLOB column
+    /// Parse the [`ATTRIBUTION_INFO`] `BLOB` column as a property list.
     ///
-    /// Calling this hits the database, so it is expensive and should
-    /// only get invoked when needed.
-    ///
-    /// This column contains metadata used by image attachments.
+    /// Calling this reads a `BLOB` from the database.
     fn attribution_info(&self, db: &Connection) -> Option<Value> {
-        Value::from_reader(self.get_blob(db, ATTACHMENT, ATTRIBUTION_INFO, self.rowid.into())?).ok()
+        Value::from_reader(open_blob(
+            db,
+            ATTACHMENT,
+            ATTRIBUTION_INFO,
+            self.rowid.into(),
+        )?)
+        .ok()
     }
 
-    /// Parse a sticker's source from the Bundle ID stored in [`STICKER_USER_INFO`] `plist` data
+    /// Parse a sticker's source from the bundle ID in [`STICKER_USER_INFO`].
     ///
-    /// Calling this hits the database, so it is expensive and should
-    /// only get invoked when needed.
+    /// Calling this reads a `BLOB` from the database.
     pub fn get_sticker_source(&self, db: &Connection) -> Option<StickerSource> {
         if let Some(sticker_info) = self.sticker_info(db) {
             let plist = plist_as_dictionary(&sticker_info).ok()?;
@@ -530,16 +599,21 @@ impl Attachment {
         None
     }
 
-    /// Parse a sticker's application name stored in [`ATTRIBUTION_INFO`] `plist` data
+    /// Parse this attachment's attribution from [`ATTRIBUTION_INFO`].
     ///
-    /// Calling this hits the database, so it is expensive and should
-    /// only get invoked when needed.
+    /// Calling this reads a `BLOB` from the database.
+    pub fn get_attribution(&self, db: &Connection) -> Option<AttachmentAttribution> {
+        AttachmentAttribution::from_plist(&self.attribution_info(db)?)
+    }
+
+    /// Return a sticker's attributed application name from [`ATTRIBUTION_INFO`].
+    ///
+    /// Returns `None` unless the property list contains non-empty `bundle-id`
+    /// and `name` strings.
+    ///
+    /// Calling this reads a `BLOB` from the database.
     pub fn get_sticker_source_application_name(&self, db: &Connection) -> Option<String> {
-        if let Some(attribution_info) = self.attribution_info(db) {
-            let plist = plist_as_dictionary(&attribution_info).ok()?;
-            return Some(plist.get("name")?.as_string()?.to_owned());
-        }
-        None
+        self.get_attribution(db)?.name
     }
 
     /// Resolve a sticker's [`StickerSource`] into a [`StickerDecoration`].
@@ -588,26 +662,32 @@ impl Attachment {
 // MARK: Tests
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
+
     use crate::{
         tables::{
             attachment::{
-                Attachment, DEFAULT_ATTACHMENT_ROOT, DEFAULT_SMS_ROOT, DEFAULT_STICKER_CACHE_ROOT,
-                MediaType,
+                Attachment, AttachmentAttribution, DEFAULT_ATTACHMENT_ROOT, DEFAULT_SMS_ROOT,
+                DEFAULT_STICKER_CACHE_ROOT, MediaType,
             },
             table::get_connection,
         },
         util::{platform::Platform, query_context::QueryContext},
     };
 
+    use plist::{Dictionary, Value};
+
     use std::{
         collections::BTreeSet,
         env::current_dir,
+        fs::File,
         path::{Path, PathBuf},
     };
 
     fn sample_attachment() -> Attachment {
         Attachment {
             rowid: 1,
+            guid: None,
             filename: Some("a/b/c.png".to_string()),
             uti: Some("public.png".to_string()),
             mime_type: Some("image/png".to_string()),
@@ -616,7 +696,6 @@ mod tests {
             is_sticker: false,
             hide_attachment: 0,
             emoji_description: None,
-            copied_path: None,
         }
     }
 
@@ -671,6 +750,38 @@ mod tests {
         let mut attachment = sample_attachment();
         attachment.mime_type = None;
         assert_eq!(attachment.mime_type(), MediaType::Unknown);
+    }
+
+    #[test]
+    fn is_animated_sticker_static_heic() {
+        let mut attachment = sample_attachment();
+        attachment.is_sticker = true;
+        attachment.mime_type = Some("image/heic".to_string());
+        assert!(!attachment.is_animated_sticker());
+    }
+
+    #[test]
+    fn is_animated_sticker_heic_sequence() {
+        let mut attachment = sample_attachment();
+        attachment.is_sticker = true;
+        attachment.mime_type = Some("image/heic-sequence".to_string());
+        assert!(attachment.is_animated_sticker());
+    }
+
+    #[test]
+    fn is_animated_sticker_video_memoji() {
+        let mut attachment = sample_attachment();
+        attachment.is_sticker = true;
+        attachment.mime_type = Some("video/quicktime".to_string());
+        assert!(attachment.is_animated_sticker());
+    }
+
+    #[test]
+    fn is_animated_sticker_requires_sticker_flag() {
+        let mut attachment = sample_attachment();
+        attachment.is_sticker = false;
+        attachment.mime_type = Some("video/quicktime".to_string());
+        assert!(!attachment.is_animated_sticker());
     }
 
     #[test]
@@ -779,19 +890,6 @@ mod tests {
     }
 
     #[test]
-    fn can_get_resolved_path_ios_custom() {
-        let db_path = PathBuf::from("fake_root");
-        let attachment = sample_attachment();
-
-        // iOS Backups store attachments at the same level as the database file, so if the backup
-        // is intact, the custom root is not relevant
-        assert_eq!(
-            attachment.resolved_attachment_path(&Platform::iOS, &db_path, Some("custom/root")),
-            Some("fake_root/41/41746ffc65924078eae42725c979305626f57cca".to_string())
-        );
-    }
-
-    #[test]
     fn can_get_resolved_path_ios_custom_ignores_prefixed_path() {
         let db_path = PathBuf::from("fake_root");
         let mut attachment = sample_attachment();
@@ -837,18 +935,6 @@ mod tests {
     }
 
     #[test]
-    fn cant_get_missing_resolved_path_ios() {
-        let db_path = PathBuf::from("fake_root");
-        let mut attachment = sample_attachment();
-        attachment.filename = None;
-
-        assert_eq!(
-            attachment.resolved_attachment_path(&Platform::iOS, &db_path, None),
-            None
-        );
-    }
-
-    #[test]
     fn can_get_attachment_bytes_no_filter() {
         let db_path = current_dir()
             .unwrap()
@@ -859,53 +945,12 @@ mod tests {
 
         let context = QueryContext::default();
 
-        assert!(Attachment::get_total_attachment_bytes(&connection, &context).is_ok());
-    }
-
-    #[test]
-    fn can_get_attachment_bytes_start_filter() {
-        let db_path = current_dir()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("imessage-database/test_data/db/test.db");
-        let connection = get_connection(&db_path).unwrap();
-
-        let mut context = QueryContext::default();
-        context.set_start("2020-01-01").unwrap();
-
-        assert!(Attachment::get_total_attachment_bytes(&connection, &context).is_ok());
-    }
-
-    #[test]
-    fn can_get_attachment_bytes_end_filter() {
-        let db_path = current_dir()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("imessage-database/test_data/db/test.db");
-        let connection = get_connection(&db_path).unwrap();
-
-        let mut context = QueryContext::default();
-        context.set_end("2020-01-01").unwrap();
-
-        assert!(Attachment::get_total_attachment_bytes(&connection, &context).is_ok());
-    }
-
-    #[test]
-    fn can_get_attachment_bytes_start_end_filter() {
-        let db_path = current_dir()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("imessage-database/test_data/db/test.db");
-        let connection = get_connection(&db_path).unwrap();
-
-        let mut context = QueryContext::default();
-        context.set_start("2020-01-01").unwrap();
-        context.set_end("2021-01-01").unwrap();
-
-        assert!(Attachment::get_total_attachment_bytes(&connection, &context).is_ok());
+        // SUM(total_bytes) over the fixture's four attachment rows:
+        // 24560 + 60664 + 20479 + 610063
+        assert_eq!(
+            Attachment::get_total_attachment_bytes(&connection, &context).unwrap(),
+            715766
+        );
     }
 
     #[test]
@@ -934,43 +979,12 @@ mod tests {
         let connection = get_connection(&db_path).unwrap();
 
         let mut context = QueryContext::default();
-        context.set_start("2020-01-01").unwrap();
-        context.set_end("2021-01-01").unwrap();
+        context.set_start("2020-01-01", &Utc).unwrap();
+        context.set_end("2021-01-01", &Utc).unwrap();
         context.set_selected_chat_ids(BTreeSet::from([1, 2, 3]));
         context.set_selected_handle_ids(BTreeSet::from([1, 2, 3]));
 
         assert!(Attachment::get_total_attachment_bytes(&connection, &context).is_ok());
-    }
-
-    #[test]
-    fn can_get_file_size_bytes() {
-        let attachment = sample_attachment();
-
-        assert_eq!(attachment.file_size(), String::from("100.00 B"));
-    }
-
-    #[test]
-    fn can_get_file_size_kb() {
-        let mut attachment = sample_attachment();
-        attachment.total_bytes = 2300;
-
-        assert_eq!(attachment.file_size(), String::from("2.25 KB"));
-    }
-
-    #[test]
-    fn can_get_file_size_mb() {
-        let mut attachment = sample_attachment();
-        attachment.total_bytes = 5612000;
-
-        assert_eq!(attachment.file_size(), String::from("5.35 MB"));
-    }
-
-    #[test]
-    fn can_get_file_size_gb() {
-        let mut attachment: Attachment = sample_attachment();
-        attachment.total_bytes = 9234712394;
-
-        assert_eq!(attachment.file_size(), String::from("8.60 GB"));
     }
 
     #[test]
@@ -979,5 +993,108 @@ mod tests {
         attachment.total_bytes = i64::MAX;
 
         assert_eq!(attachment.file_size(), String::from("8388608.00 TB"));
+    }
+
+    fn attribution_fixture(name: &str) -> Value {
+        let plist_path = current_dir()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("imessage-database/test_data/attribution/{name}"));
+        Value::from_reader(File::open(plist_path).unwrap()).unwrap()
+    }
+
+    fn test_db() -> rusqlite::Connection {
+        let db_path = current_dir()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("imessage-database/test_data/db/test.db");
+        get_connection(&db_path).unwrap()
+    }
+
+    #[test]
+    fn can_parse_drawing_attribution() {
+        let attribution = AttachmentAttribution::from_plist(&attribution_fixture("Drawing.plist"))
+            .expect("Drawing.plist names a source app");
+
+        assert_eq!(
+            attribution.bundle_id,
+            "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.PaperKit.MessagesDrawingBoard"
+        );
+        assert_eq!(attribution.name.as_deref(), Some("Drawing"));
+        assert_eq!(attribution.adam_id, None);
+        assert_eq!(
+            attribution.app_bundle_id(),
+            Some("com.apple.PaperKit.MessagesDrawingBoard")
+        );
+        assert!(attribution.is_drawing());
+    }
+
+    #[test]
+    fn can_parse_sticker_attribution() {
+        let attribution = AttachmentAttribution::from_plist(&attribution_fixture("Sticker.plist"))
+            .expect("Sticker.plist names a source app");
+
+        assert_eq!(attribution.name.as_deref(), Some("Free People"));
+        assert_eq!(attribution.adam_id, Some(659_532_790));
+        assert_eq!(
+            attribution.app_bundle_id(),
+            Some("com.freepeople.iosapp-production.stickers")
+        );
+        assert!(!attribution.is_drawing());
+    }
+
+    #[test]
+    fn cant_parse_attribution_without_bundle_id() {
+        let mut payload = Dictionary::new();
+        payload.insert("pgensh".to_string(), Value::Integer(1024.into()));
+        payload.insert("pgensw".to_string(), Value::Integer(1024.into()));
+
+        assert_eq!(
+            AttachmentAttribution::from_plist(&Value::Dictionary(payload)),
+            None
+        );
+    }
+
+    #[test]
+    fn can_get_drawing_attribution_from_db() {
+        let db = test_db();
+        let mut attachment = sample_attachment();
+        attachment.rowid = 4;
+
+        let attribution = attachment
+            .get_attribution(&db)
+            .expect("attachment 4 is a drawing");
+
+        assert!(attribution.is_drawing());
+        assert_eq!(attribution.name.as_deref(), Some("Drawing"));
+    }
+
+    #[test]
+    fn can_get_sticker_attribution_from_db() {
+        let db = test_db();
+        let attachment = sample_attachment();
+
+        let attribution = attachment
+            .get_attribution(&db)
+            .expect("attachment 1 is an app sticker");
+
+        assert!(!attribution.is_drawing());
+        assert_eq!(attribution.adam_id, Some(659_532_790));
+        assert_eq!(
+            attachment.get_sticker_source_application_name(&db),
+            Some("Free People".to_string())
+        );
+    }
+
+    #[test]
+    fn cant_get_attribution_from_db_without_column() {
+        let db = test_db();
+        let mut attachment = sample_attachment();
+        attachment.rowid = 2;
+
+        assert_eq!(attachment.get_attribution(&db), None);
+        assert_eq!(attachment.get_sticker_source_application_name(&db), None);
     }
 }

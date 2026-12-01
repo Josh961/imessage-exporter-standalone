@@ -1,5 +1,5 @@
 /*!
- Variants represent the different types of iMessages that exist in the `messages` table.
+ Message classification helpers for rows from the `message` table.
 */
 
 use std::fmt::Display;
@@ -17,21 +17,21 @@ use crate::{
 
 /// # Tapbacks
 ///
-/// [Tapbacks](https://support.apple.com/guide/messages/react-with-tapbacks-icht504f698a/mac) look like normal messages in the database. Only the latest tapback
-/// is stored. For example:
+/// Tapbacks look like normal messages in the database. Only the latest tapback
+/// state is stored. For example:
 ///
 /// - user receives message -> user likes message
-///   - This will create a message and a like message
+///   - This creates a message and a like message.
 /// - user receives message -> user likes message -> user unlikes message
-///   - This will create a message and a like message
-///   - but that like message will get dropped when the unlike message arrives
-///   - When messages drop the ROWIDs become non-sequential: the ID of the dropped message row is not reused
-///   - This means unliking an old message will make it look like the tapback was applied/removed at the
-///     time of latest change; the history of tapback statuses is not kept
+///   - This creates a message and a like message.
+///   - The like message is removed when the unlike message arrives.
+///   - Removed rows leave gaps in `ROWID`; the row ID is not reused.
+///   - The database keeps the latest tapback state, not the full tapback history.
 ///
 /// ## Technical detail
 ///
-/// The index specified by the prefix maps to the index of the body part given by [`Message::parse_body()`](crate::tables::messages::Message::parse_body).
+/// The index specified by the prefix identifies a parsed message body part;
+/// see [`Message::components`](crate::tables::messages::Message::components).
 ///
 /// - `bp:` GUID prefix for bubble message tapbacks (url previews, apps, etc).
 /// - `p:0/` GUID prefix for normal messages (body text, attachments).
@@ -75,109 +75,120 @@ impl Display for Tapback<'_> {
     }
 }
 
-/// Application Messages
+/// iMessage app balloon kind.
 ///
-/// Messages sent via an app's iMessage integration will send in a special balloon instead of a normal
-/// text balloon. This represents the different variants of message balloon.
+/// App integrations use custom balloons instead of the normal text bubble. This
+/// enum identifies the supported balloon families.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CustomBalloon<'a> {
-    /// Generic third party [applications](crate::message_types::app)
+    /// Generic third-party [application](crate::message_types::app).
     Application(&'a str),
-    /// [URL](crate::message_types::url) previews
+    /// [URL](crate::message_types::url) preview.
     URL,
-    /// Handwritten animated messages
+    /// Handwritten animated message.
     Handwriting,
-    /// Digital Touch message
+    /// Digital Touch message.
     DigitalTouch,
-    /// Apple Pay (one of Sent, Requested, Received)
+    /// Apple Pay message (one of Sent, Requested, Received)
     ApplePay,
-    /// Fitness.app messages
+    /// Fitness.app message.
     Fitness,
-    /// Photos.app slideshow messages
+    /// Photos.app slideshow message.
     Slideshow,
-    /// [Check In](https://support.apple.com/guide/iphone/use-check-in-iphc143bb7e9/ios) messages
+    /// [Check In](https://support.apple.com/guide/iphone/use-check-in-iphc143bb7e9/ios) message.
     CheckIn,
-    /// Find My messages
+    /// Find My message.
     FindMy,
-    /// Poll messages
+    /// Poll message.
     Polls,
+    /// Apple [Business Chat](crate::message_types::business_chat) message.
+    Business,
 }
 
-/// URL Message Types
+/// Specialized payload carried by a URL balloon.
 ///
-/// Apple sometimes overloads `com.apple.messages.URLBalloonProvider` with
-/// other types of messages; this enum represents those variants.
+/// Apple reuses `com.apple.messages.URLBalloonProvider` for link previews and a
+/// few richer payloads. This enum stores the parsed result.
 #[derive(Debug, PartialEq)]
 pub enum URLOverride<'a> {
-    /// [`URL`](crate::message_types::url) previews
+    /// Standard [`URL`](crate::message_types::url) preview.
     Normal(URLMessage<'a>),
-    /// [`Apple Music`](crate::message_types::music) messages
+    /// [`Apple Music`](crate::message_types::music) message.
     AppleMusic(MusicMessage<'a>),
-    /// [`App Store`](crate::message_types::app_store) messages
+    /// [`App Store`](crate::message_types::app_store) message.
     AppStore(AppStoreMessage<'a>),
-    /// [`Collaboration`](crate::message_types::collaboration) messages
+    /// [`Collaboration`](crate::message_types::collaboration) message.
     Collaboration(CollaborationMessage<'a>),
-    /// [`Placemark`](crate::message_types::placemark) messages
+    /// [`Placemark`](crate::message_types::placemark) message.
     SharedPlacemark(PlacemarkMessage<'a>),
 }
 
-/// Announcement Message Types
+/// Non-balloon announcement represented by a message row.
 ///
-/// Announcements are messages sent to a thread for actions that are not balloons, i.e.
-/// updating the name of the group or changing the group photo
+/// Announcements cover thread-level events such as group changes and fully
+/// unsent messages.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Announcement<'a> {
-    /// All parts of the message were unsent
+    /// All parts of the message were unsent.
     FullyUnsent,
-    /// A group action
+    /// Group action.
     GroupAction(GroupAction<'a>),
-    /// A user kept an audio message
+    /// User kept an audio message.
     AudioMessageKept,
-    /// Types that may occur in the future
-    Unknown(&'a i32),
 }
 
-/// Tapback Action Container
+/// Whether a tapback was added or removed.
 ///
-/// Tapbacks can either be added or removed; this enum represents those states
 #[derive(Debug, PartialEq, Eq)]
 pub enum TapbackAction {
-    /// Tapback was added to the message
+    /// Tapback was added to the message.
     Added,
-    /// Tapback was removed from the message
+    /// Tapback was removed from the message.
     Removed,
 }
 
-/// Message variant container
-///
-/// Messages can exist as one of many different variants, this encapsulates
-/// all of the possibilities.
+/// High-level classification for a message row.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Variant<'a> {
-    /// An iMessage with a standard text body that may include attachments
+    /// Standard message body, possibly with attachments.
     Normal,
-    /// A message that has been [edited](crate::message_types::edited::EditStatus::Edited) or [unsent](crate::message_types::edited::EditStatus::Unsent)
+    /// Message with edited or unsent parts.
     Edited,
     /// A [tapback](https://support.apple.com/guide/messages/react-with-tapbacks-icht504f698a/mac)
     ///
-    /// The `usize` indicates the index of the message's [`parse_body()`](crate::tables::messages::Message::parse_body) the tapback is applied to.
+    /// The `usize` is the body component index the tapback applies to.
     Tapback(usize, TapbackAction, Tapback<'a>),
-    /// An [iMessage app](https://support.apple.com/en-us/HT206906) generated message
+    /// Message generated by an iMessage app integration.
     App(CustomBalloon<'a>),
-    /// A `SharePlay` message
+    /// SharePlay message.
     SharePlay,
-    /// A vote cast on a poll
+    /// Vote cast on a poll.
     Vote,
-    /// A new option sent to a poll
+    /// New option sent to a poll.
     PollUpdate,
-    /// Container for new or unknown messages
+    /// Unmapped `item_type`.
     Unknown(i32),
 }
 
-/// Defines behavior for different types of messages that have custom balloons
+/// Parser for custom balloon payloads stored in message plist data.
 pub trait BalloonProvider<'a> {
-    /// Creates the object from a [`Value`] of item attributes
+    /// Parse the type from a plist payload.
     fn from_map(payload: &'a Value) -> Result<Self, PlistParseError>
     where
         Self: Sized;
+}
+
+/// URL fields shared by payloads that store both final and original URLs.
+pub trait HasUrl {
+    /// The URL that ended up serving content, after redirects.
+    fn url(&self) -> Option<&str>;
+
+    /// The original URL before redirects.
+    fn original_url(&self) -> Option<&str>;
+
+    /// Return the final URL, falling back to the original URL.
+    #[must_use]
+    fn get_url(&self) -> Option<&str> {
+        self.url().or(self.original_url())
+    }
 }

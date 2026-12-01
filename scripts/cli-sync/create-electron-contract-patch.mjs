@@ -20,8 +20,9 @@ const tag = explicitTag || metadata?.tag;
 const force = options.has('--force');
 const contractFiles = [
   'imessage-exporter/Cargo.toml',
-  'imessage-exporter/src/app/compatibility/attachment_manager.rs',
+  'imessage-exporter/src/app/compatibility/attachment_manager/manager.rs',
   'imessage-exporter/src/app/compatibility/backup.rs',
+  'imessage-exporter/src/app/compatibility/models.rs',
   'imessage-exporter/src/app/options.rs',
   'imessage-exporter/src/app/progress.rs',
   'imessage-exporter/src/app/runtime.rs',
@@ -120,9 +121,13 @@ try {
   }
 
   console.log(`Cloning upstream ${tag}...`);
-  run('git', ['clone', '--depth', '1', '--branch', tag, upstreamRepo, upstreamDir], {
-    stdio: 'inherit',
-  });
+  run(
+    'git',
+    ['-c', 'core.autocrlf=false', 'clone', '--depth', '1', '--branch', tag, upstreamRepo, upstreamDir],
+    {
+      stdio: 'inherit',
+    },
+  );
 
   copyContractFiles(upstreamDir, baseDir);
   copyContractFiles(vendorDir, forkDir);
@@ -141,7 +146,7 @@ try {
     patch = error.stdout || '';
   }
 
-  patch = patch.replaceAll('a/base/', 'a/').replaceAll('b/fork/', 'b/');
+  patch = patch.replaceAll('a/base/', 'a/').replaceAll('b/fork/', 'b/').replace(/\r\n/g, '\n');
   if (!patch.trim()) {
     throw new Error(`Generated patch is empty; refusing to overwrite ${patchPath}`);
   }

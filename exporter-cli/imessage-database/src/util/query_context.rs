@@ -1,62 +1,74 @@
 /*!
- Contains logic for handling query filter configurations.
+ SQL filter state for message queries.
 */
 use std::collections::BTreeSet;
 
-use chrono::prelude::*;
+use chrono::TimeZone;
 
 use crate::{
     error::query_context::QueryContextError,
-    util::dates::{TIMESTAMP_FACTOR, get_offset},
+    util::dates::{MESSAGES_EPOCH_UNIX_SECS, TIMESTAMP_FACTOR},
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
-/// Represents filter configurations for a SQL query.
+/// Filters applied to message count and stream queries.
 pub struct QueryContext {
-    /// The start date filter. Only messages sent on or after this date will be included.
+    /// Inclusive lower-bound timestamp for message dates.
     pub start: Option<i64>,
-    /// The end date filter. Only messages sent before this date will be included.
+    /// Inclusive upper-bound timestamp for message dates.
     pub end: Option<i64>,
-    /// Selected handle IDs
+    /// Handle row IDs included in the query.
     pub selected_handle_ids: Option<BTreeSet<i32>>,
-    /// Selected chat IDs
+    /// Chat row IDs included in the query.
     pub selected_chat_ids: Option<BTreeSet<i32>>,
 }
 
 impl QueryContext {
-    /// Populate a [`QueryContext`] with a start date
+    /// Set the inclusive lower-bound date from `YYYY-MM-DD`.
+    ///
+    /// Use midnight on that date in `zone` as the bound.
+    ///
     /// # Example:
     ///
     /// ```
+    /// use chrono::Utc;
     /// use imessage_database::util::query_context::QueryContext;
     ///
     /// let mut context = QueryContext::default();
-    /// context.set_start("2023-01-01");
+    /// context.set_start("2023-01-01", &Utc);
     /// ```
-    pub fn set_start(&mut self, start: &str) -> Result<(), QueryContextError> {
-        let timestamp = QueryContext::sanitize_date(start)
+    pub fn set_start<Tz: TimeZone>(
+        &mut self,
+        start: &str,
+        zone: &Tz,
+    ) -> Result<(), QueryContextError> {
+        let timestamp = QueryContext::sanitize_date(start, zone)
             .ok_or(QueryContextError::InvalidDate(start.to_string()))?;
         self.start = Some(timestamp);
         Ok(())
     }
 
-    /// Populate a [`QueryContext`] with an end date
+    /// Set the inclusive upper-bound date from `YYYY-MM-DD`.
+    ///
+    /// Use midnight on that date in `zone` as the bound.
+    ///
     /// # Example:
     ///
     /// ```
+    /// use chrono::Utc;
     /// use imessage_database::util::query_context::QueryContext;
     ///
     /// let mut context = QueryContext::default();
-    /// context.set_end("2023-01-01");
+    /// context.set_end("2023-01-01", &Utc);
     /// ```
-    pub fn set_end(&mut self, end: &str) -> Result<(), QueryContextError> {
-        let timestamp = QueryContext::sanitize_date(end)
+    pub fn set_end<Tz: TimeZone>(&mut self, end: &str, zone: &Tz) -> Result<(), QueryContextError> {
+        let timestamp = QueryContext::sanitize_date(end, zone)
             .ok_or(QueryContextError::InvalidDate(end.to_string()))?;
         self.end = Some(timestamp);
         Ok(())
     }
 
-    /// Populate a [`QueryContext`] with a list of handle IDs to select
+    /// Set the handle row IDs included in the query.
     ///
     /// # Example:
     ///
@@ -71,7 +83,7 @@ impl QueryContext {
         self.selected_handle_ids = (!selected_handle_ids.is_empty()).then_some(selected_handle_ids);
     }
 
-    /// Populate a [`QueryContext`] with a list of chat IDs to select
+    /// Set the chat row IDs included in the query.
     ///
     /// # Example:
     ///
@@ -86,8 +98,8 @@ impl QueryContext {
         self.selected_chat_ids = (!selected_chat_ids.is_empty()).then_some(selected_chat_ids);
     }
 
-    /// Ensure a date string is valid
-    fn sanitize_date(date: &str) -> Option<i64> {
+    /// Parse `YYYY-MM-DD` as the Messages timestamp of midnight in `zone`.
+    fn sanitize_date<Tz: TimeZone>(date: &str, zone: &Tz) -> Option<i64> {
         if date.len() < 9 {
             return None;
         }
@@ -112,22 +124,23 @@ impl QueryContext {
             return None;
         }
 
-        let local = Local.with_ymd_and_hms(year, month, day, 0, 0, 0).single()?;
-        let stamp = local.timestamp_nanos_opt().unwrap_or(0);
+        let midnight = zone.with_ymd_and_hms(year, month, day, 0, 0, 0).single()?;
+        let stamp = midnight.timestamp_nanos_opt().unwrap_or(0);
 
-        Some(stamp - (get_offset() * TIMESTAMP_FACTOR))
+        Some(stamp - (MESSAGES_EPOCH_UNIX_SECS * TIMESTAMP_FACTOR))
     }
 
-    /// Determine if the current `QueryContext` has any filters present
+    /// `true` when any filter is set.
     ///
     /// # Example:
     ///
     /// ```
+    /// use chrono::Utc;
     /// use imessage_database::util::query_context::QueryContext;
     ///
     /// let mut context = QueryContext::default();
     /// assert!(!context.has_filters());
-    /// context.set_start("2023-01-01");
+    /// context.set_start("2023-01-01", &Utc);
     /// assert!(context.has_filters());
     /// ```
     #[must_use]
@@ -144,32 +157,31 @@ mod use_tests {
     use chrono::prelude::*;
 
     use crate::util::{
-        dates::{TIMESTAMP_FACTOR, format, get_offset},
+        dates::{MESSAGES_EPOCH_UNIX_SECS, TIMESTAMP_FACTOR, format},
         query_context::QueryContext,
     };
 
-    #[test]
-    fn can_create() {
-        let context = QueryContext::default();
-        assert!(context.start.is_none());
-        assert!(context.end.is_none());
-        assert!(!context.has_filters());
+    /// Use +05:30 to check midnight in the supplied zone rather than UTC or
+    /// the host zone.
+    fn zone() -> FixedOffset {
+        FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap()
     }
 
     #[test]
     fn can_create_start() {
         let mut context = QueryContext::default();
-        context.set_start("2020-01-01").unwrap();
+        context.set_start("2020-01-01", &zone()).unwrap();
 
-        let from_timestamp = DateTime::from_timestamp(
-            (context.start.unwrap() / TIMESTAMP_FACTOR) + get_offset(),
+        let instant = DateTime::from_timestamp(
+            (context.start.unwrap() / TIMESTAMP_FACTOR) + MESSAGES_EPOCH_UNIX_SECS,
             0,
         )
-        .unwrap()
-        .naive_utc();
-        let local = Local.from_utc_datetime(&from_timestamp);
+        .unwrap();
 
-        assert_eq!(format(&local), "Jan 01, 2020 12:00:00 AM");
+        assert_eq!(
+            format(&instant.with_timezone(&zone())),
+            "Jan 01, 2020 12:00:00 AM"
+        );
         assert!(context.start.is_some());
         assert!(context.end.is_none());
         assert!(context.has_filters());
@@ -178,43 +190,19 @@ mod use_tests {
     #[test]
     fn can_create_end() {
         let mut context = QueryContext::default();
-        context.set_end("2020-01-01").unwrap();
+        context.set_end("2020-01-01", &zone()).unwrap();
 
-        let from_timestamp =
-            DateTime::from_timestamp((context.end.unwrap() / TIMESTAMP_FACTOR) + get_offset(), 0)
-                .unwrap()
-                .naive_utc();
-        let local = Local.from_utc_datetime(&from_timestamp);
-
-        assert_eq!(format(&local), "Jan 01, 2020 12:00:00 AM");
-        assert!(context.start.is_none());
-        assert!(context.end.is_some());
-        assert!(context.has_filters());
-    }
-
-    #[test]
-    fn can_create_both() {
-        let mut context = QueryContext::default();
-        context.set_start("2020-01-01").unwrap();
-        context.set_end("2020-02-02").unwrap();
-
-        let from_timestamp = DateTime::from_timestamp(
-            (context.start.unwrap() / TIMESTAMP_FACTOR) + get_offset(),
+        let instant = DateTime::from_timestamp(
+            (context.end.unwrap() / TIMESTAMP_FACTOR) + MESSAGES_EPOCH_UNIX_SECS,
             0,
         )
-        .unwrap()
-        .naive_utc();
-        let local_start = Local.from_utc_datetime(&from_timestamp);
+        .unwrap();
 
-        let from_timestamp =
-            DateTime::from_timestamp((context.end.unwrap() / TIMESTAMP_FACTOR) + get_offset(), 0)
-                .unwrap()
-                .naive_utc();
-        let local_end = Local.from_utc_datetime(&from_timestamp);
-
-        assert_eq!(format(&local_start), "Jan 01, 2020 12:00:00 AM");
-        assert_eq!(format(&local_end), "Feb 02, 2020 12:00:00 AM");
-        assert!(context.start.is_some());
+        assert_eq!(
+            format(&instant.with_timezone(&zone())),
+            "Jan 01, 2020 12:00:00 AM"
+        );
+        assert!(context.start.is_none());
         assert!(context.end.is_some());
         assert!(context.has_filters());
     }
@@ -233,15 +221,6 @@ mod id_tests {
 
         assert_eq!(qc.selected_chat_ids, Some(BTreeSet::from([1, 2, 3])));
         assert!(qc.has_filters());
-    }
-
-    #[test]
-    fn test_can_set_selected_chat_ids_empty() {
-        let mut qc = QueryContext::default();
-        qc.set_selected_chat_ids(BTreeSet::new());
-
-        assert_eq!(qc.selected_chat_ids, None);
-        assert!(!qc.has_filters());
     }
 
     #[test]
@@ -264,15 +243,6 @@ mod id_tests {
     }
 
     #[test]
-    fn test_can_set_selected_handle_ids_empty() {
-        let mut qc = QueryContext::default();
-        qc.set_selected_handle_ids(BTreeSet::new());
-
-        assert_eq!(qc.selected_handle_ids, None);
-        assert!(!qc.has_filters());
-    }
-
-    #[test]
     fn test_can_overwrite_selected_handle_ids_empty() {
         let mut qc = QueryContext::default();
         qc.set_selected_handle_ids(BTreeSet::from([1, 2, 3]));
@@ -285,47 +255,43 @@ mod id_tests {
 
 #[cfg(test)]
 mod sanitize_tests {
+    use chrono::Utc;
+
     use crate::util::query_context::QueryContext;
 
     #[test]
-    fn can_sanitize_good() {
-        let res = QueryContext::sanitize_date("2020-01-01");
-        assert!(res.is_some());
-    }
-
-    #[test]
     fn can_reject_bad_short() {
-        let res = QueryContext::sanitize_date("1-1-20");
+        let res = QueryContext::sanitize_date("1-1-20", &Utc);
         assert!(res.is_none());
     }
 
     #[test]
     fn can_reject_bad_order() {
-        let res = QueryContext::sanitize_date("01-01-2020");
+        let res = QueryContext::sanitize_date("01-01-2020", &Utc);
         assert!(res.is_none());
     }
 
     #[test]
     fn can_reject_bad_month() {
-        let res = QueryContext::sanitize_date("2020-31-01");
+        let res = QueryContext::sanitize_date("2020-31-01", &Utc);
         assert!(res.is_none());
     }
 
     #[test]
     fn can_reject_bad_day() {
-        let res = QueryContext::sanitize_date("2020-01-32");
+        let res = QueryContext::sanitize_date("2020-01-32", &Utc);
         assert!(res.is_none());
     }
 
     #[test]
     fn can_reject_bad_data() {
-        let res = QueryContext::sanitize_date("2020-AB-CD");
+        let res = QueryContext::sanitize_date("2020-AB-CD", &Utc);
         assert!(res.is_none());
     }
 
     #[test]
     fn can_reject_wrong_hyphen() {
-        let res = QueryContext::sanitize_date("2020–01–01");
+        let res = QueryContext::sanitize_date("2020–01–01", &Utc);
         assert!(res.is_none());
     }
 }

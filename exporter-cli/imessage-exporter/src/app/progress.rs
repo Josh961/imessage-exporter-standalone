@@ -16,12 +16,11 @@ const BAR_FILL: char = '#';
 const BAR_ARROW: char = '>';
 const BAR_EMPTY: char = ' ';
 
-const HUMAN_COUNT_THRESHOLDS: [(u64, &str); 5] = [
+const HUMAN_COUNT_THRESHOLDS: [(u64, &str); 4] = [
     (1_000_000_000_000, "T"), // trillion
     (1_000_000_000, "B"),     // billion
     (1_000_000, "M"),         // million
     (1_000, "k"),             // thousand
-    (0, ""),                  // no suffix
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,7 +77,7 @@ pub struct ExportProgress {
 }
 
 impl ExportProgress {
-    /// Creates a new hidden progress bar. Pass `enabled = false` to make
+    /// Build a hidden progress bar. Pass `enabled = false` to make
     /// every subsequent method call a no-op.
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -90,7 +89,7 @@ impl ExportProgress {
         }
     }
 
-    /// Starts the progress bar with the specified total length
+    /// Start the progress bar with the specified total length.
     pub fn start(&self, length: i64) {
         let length = length.try_into().unwrap_or(0);
         self.length.set(length);
@@ -109,7 +108,7 @@ impl ExportProgress {
         self.draw();
     }
 
-    /// Sets the progress bar to default style (clears any busy message)
+    /// Clear any busy message and draw the default progress style.
     pub fn set_default_style(&self) {
         if !self.enabled {
             return;
@@ -118,7 +117,7 @@ impl ExportProgress {
         self.draw();
     }
 
-    /// Sets the progress bar to busy style with a message
+    /// Draw the busy progress style with a message.
     pub fn set_busy_style(&self, message: String) {
         *self.message.borrow_mut() = Some(message.clone());
         self.emit_progress(
@@ -134,7 +133,7 @@ impl ExportProgress {
         self.draw();
     }
 
-    /// Sets the position of the progress bar
+    /// Set the progress bar position.
     pub fn set_position(&self, pos: u64) {
         self.position.set(pos);
         self.emit_progress("exporting", pos, self.length.get(), None, None);
@@ -285,6 +284,23 @@ impl Default for ExportProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_progress_event_camel_case_json() {
+        let event = ProgressEvent {
+            event_type: "progress".to_string(),
+            phase: "exporting".to_string(),
+            current: 25,
+            total: 100,
+            percentage: 25.0,
+            message: Some("Exporting".to_string()),
+            current_file: None,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"eventType\":\"progress\""));
+        assert!(json.contains("\"phase\":\"exporting\""));
+        assert!(json.contains("\"currentFile\":null"));
+    }
 
     #[test]
     fn test_format_with_commas() {

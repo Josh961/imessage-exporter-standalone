@@ -1,57 +1,113 @@
 /*!
- This module represents common (but not all) columns in the `message` table.
+ Message table rows, query helpers, and body parsing.
 
- # Iterating over Message Data
+ # Iterating Over Message Data
 
- Generally, use [`Message::stream()`] to iterate over message rows.
+ Compose the message query from probed [`Capabilities`]. For [`Message`],
+ use [`Message::stream_rows()`] to prepare the query and [`Message::rows()`]
+ to iterate over it; there is no [`Table`](crate::tables::table::Table)
+ implementation for this type.
 
  ## Example
  ```no_run
  use imessage_database::{
-     error::table::TableError,
      tables::{
+         capabilities::Capabilities,
          messages::Message,
-         table::{get_connection, Table},
+         table::get_connection,
      },
-     util::dirs::default_db_path,
+     util::{dirs::default_db_path, query_context::QueryContext},
  };
 
- // Your custom error type
- #[derive(Debug)]
- struct ProgramError(TableError);
-
- impl From<TableError> for ProgramError {
-     fn from(err: TableError) -> Self {
-         Self(err)
-     }
- }
-
  // Get the default database path and connect to it
- let db_path = default_db_path();
+ let db_path = default_db_path().unwrap();
  let conn = get_connection(&db_path).unwrap();
 
- Message::stream(&conn, |message_result| {
-    match message_result {
-        Ok(message) => println!("Message: {:#?}", message),
-        Err(e) => eprintln!("Error: {:?}", e),
-    }
-    Ok::<(), ProgramError>(())
- }).unwrap();
+ // Probe the schema once and use the result to compose every message query
+ let capabilities = Capabilities::determine(&conn).unwrap();
+ let query_context = QueryContext::default();
+
+ let mut statement = Message::stream_rows(&conn, &capabilities, &query_context).unwrap();
+ for message_result in Message::rows(&mut statement, []).unwrap() {
+     match message_result {
+         Ok(message) => println!("Message: {:#?}", message),
+         Err(e) => eprintln!("Error: {:?}", e),
+     }
+ }
+ ```
+
+ # Iterating Over Filtered Message Data
+
+ Use a [`QueryContext`] to specify filters and constraints for the message query.
+
+ ## Example
+ ```no_run
+ use chrono::Utc;
+ use imessage_database::{
+     tables::{
+         capabilities::Capabilities,
+         messages::Message,
+         table::get_connection,
+     },
+     util::{dirs::default_db_path, query_context::QueryContext},
+ };
+
+ // Get the default database path and connect to it
+ let db_path = default_db_path().unwrap();
+ let conn = get_connection(&db_path).unwrap();
+ let capabilities = Capabilities::determine(&conn).unwrap();
+ let mut query_context = QueryContext::default();
+
+ // Customize the query context as needed
+ // For example, filter messages by date using midnight in `Utc`:
+ query_context.set_start("2023-01-01", &Utc).unwrap();
+ query_context.set_end("2023-12-31", &Utc).unwrap();
+
+ // Prepare the statement for streaming rows
+ let mut statement = Message::stream_rows(&conn, &capabilities, &query_context).unwrap();
+
+ // Iterate over the streamed rows and handle each message result
+ for message_result in Message::rows(&mut statement, []).unwrap() {
+     match message_result {
+         Ok(message) => println!("Message: {:#?}", message),
+         Err(e) => eprintln!("Error: {:?}", e),
+     }
+ }
  ```
 
  # Making Custom Message Queries
 
- In addition to columns from the `message` table, there are several additional fields represented
- by [`Message`]  that are not present in the database:
+ [`Message`] includes a few fields that are derived by the default query and
+ are not direct `message` table columns:
 
  - [`Message::chat_id`]
  - [`Message::num_attachments`]
  - [`Message::deleted_from`]
  - [`Message::num_replies`]
 
+ [`Message::rows`] and [`Message::row`] resolve result columns by name once,
+ then decode by ordinal. Column order is immaterial; column names are not. Six
+ columns are mandatory: `rowid`, `guid`, `date`, `is_from_me`,
+ `num_attachments`, and `num_replies`. A query that omits any of them fails to
+ deserialize. Every other column [`Message`] reads may be omitted and takes its
+ default. Thus,
+ [`Message::filter_action`] and [`Message::filter_sub_action`] read as `None`
+ against schemas without those columns.
+
+ Body parsing uses optional `attributedBody`, `message_summary_info`, and
+ `has_payload_data` result columns. The payload flag is `payload_data IS NOT
+ NULL`; custom `m.*` projections can supply raw `payload_data` instead. Missing
+ parser inputs are treated as absent, so a projection containing only `text`
+ still produces plain-text body components. Text recovery failures preserve
+ the row's metadata and any recovered body components or edit metadata.
+
+ Built-in queries preserve the storage bytes of text-valued parser inputs in
+ UTF-16 databases. Custom queries must cast such inputs to `BLOB` to prevent
+ SQLite from transcoding them to UTF-8 before parsing.
+
  ## Sample Queries
 
- To provide a custom query, ensure inclusion of the foregoing columns:
+ Custom queries must include those derived columns:
 
  ```sql
  SELECT
@@ -68,7 +124,8 @@
      m.date;
  ```
 
- If the source database does not include these required columns, include them as so:
+ If a source database does not include recoverable-message or reply columns,
+ synthesize the missing values:
 
  ```sql
  SELECT
@@ -86,19 +143,16 @@
 
  ## Custom Query Example
 
- The following will return an iterator over messages that have an associated emoji:
+ This returns an iterator over messages that have an associated emoji:
 
 
  ```no_run
  use imessage_database::{
-     tables::{
-         messages::Message,
-         table::{get_connection, Table},
-     },
+     tables::{messages::Message, table::get_connection},
      util::dirs::default_db_path
  };
 
- let db_path = default_db_path();
+ let db_path = default_db_path().unwrap();
  let db = get_connection(&db_path).unwrap();
 
  let mut statement = db.prepare_cached("
@@ -126,13 +180,13 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
-    io::Read,
+    io::{Cursor, Read},
 };
 
-use chrono::{DateTime, offset::Local};
+use chrono::{DateTime, TimeZone, Utc};
 use crabstep::TypedStreamDeserializer;
 use plist::Value;
-use rusqlite::{CachedStatement, Connection, Result, Row};
+use rusqlite::{CachedStatement, Connection, Params, Result, Statement};
 
 use crate::{
     error::{message::MessageError, table::TableError},
@@ -140,151 +194,155 @@ use crate::{
         edited::{EditStatus, EditedMessage},
         expressives::{BubbleEffect, Expressive, ScreenEffect},
         polls::Poll,
-        text_effects::TextEffect,
+        text_effects::text_effect::TextEffect,
         translation::Translation,
         variants::{Announcement, BalloonProvider, CustomBalloon, Tapback, TapbackAction, Variant},
     },
     tables::{
-        diagnostic::MessageDiagnostic,
+        capabilities::Capabilities,
+        diagnostic::{MessageDiagnostic, count_query, table_exists},
         messages::{
             body::{parse_body_legacy, parse_body_typedstream},
-            models::{BubbleComponent, GroupAction, Service, SharedLocation, TextAttributes},
-            query_parts::{ios_13_older_query, ios_14_15_query, ios_16_newer_query},
+            columns::MessageColumns,
+            models::{BubbleComponent, FilterAction, GroupAction, Service, SharedLocation},
+            query_parts::{from_clause, message_query, prepare_message_query},
         },
         table::{
-            ATTRIBUTED_BODY, CHAT_MESSAGE_JOIN, Cacheable, MESSAGE, MESSAGE_ATTACHMENT_JOIN,
-            MESSAGE_PAYLOAD, MESSAGE_SUMMARY_INFO, RECENTLY_DELETED, Table,
+            CHAT_MESSAGE_JOIN, MESSAGE, MESSAGE_PAYLOAD, MESSAGE_SUMMARY_INFO, RECENTLY_DELETED,
+            flatten_row, open_blob,
         },
     },
     util::{
         bundle_id::parse_balloon_bundle_id,
-        dates::{get_local_time, readable_diff},
+        dates::{readable_diff, to_utc},
         query_context::QueryContext,
         streamtyped,
     },
 };
 
-// MARK: Columns
-/// The required columns, interpolated into the most recent schema due to performance considerations
-pub(crate) const COLS: &str = "rowid, guid, text, service, handle_id, destination_caller_id, subject, date, date_read, date_delivered, is_from_me, is_read, item_type, other_handle, share_status, share_direction, group_title, group_action_type, associated_message_guid, associated_message_type, balloon_bundle_id, expressive_send_style_id, thread_originator_guid, thread_originator_part, date_edited, associated_message_emoji";
-
-/// Represents a single row in the `message` table.
-///
-/// Additional information is available in the [parent](crate::tables::messages::message) module.
+/// Row from the `message` table, with body and edit metadata parsed during row decoding.
 #[derive(Debug)]
-#[allow(non_snake_case)]
 pub struct Message {
-    /// The unique identifier for the message in the database
+    /// Message row ID.
     pub rowid: i32,
-    /// The globally unique identifier for the message
+    /// Message GUID.
     pub guid: String,
-    /// The text of the message, which may require calling [`Self::parse_body()`] and [`Self::apply_body()`] to populate
+    /// Plain body text, decoded from `attributedBody` when available.
     pub text: Option<String>,
-    /// The service the message was sent from
+    /// Raw service name.
     pub service: Option<String>,
-    /// The ID of the person who sent the message
+    /// Sender handle row ID.
     pub handle_id: Option<i32>,
-    /// The address the database owner received the message at, i.e. a phone number or email
+    /// Address that received the message.
     pub destination_caller_id: Option<String>,
-    /// The content of the Subject field
+    /// Subject field.
     pub subject: Option<String>,
-    /// The date the message was written to the database
+    /// Raw timestamp for when the message was written to the database.
     pub date: i64,
-    /// The date the message was read
+    /// Raw timestamp for when the message was read.
     pub date_read: i64,
-    /// The date a message was delivered
+    /// Raw timestamp for when the message was delivered.
     pub date_delivered: i64,
-    /// `true` if the database owner sent the message, else `false`
+    /// `true` when the database owner sent the message.
     pub is_from_me: bool,
-    /// `true` if the message was read by the recipient, else `false`
+    /// `true` when the message was read by the recipient.
     pub is_read: bool,
-    /// Intermediate data for determining the [`Variant`] of a message
+    /// Message item type used by [`variant`](Self::variant).
     pub item_type: i32,
-    /// Optional handle for the recipient of a message that includes shared content
+    /// Additional handle used by shared-location and group-action messages.
     pub other_handle: Option<i32>,
-    /// Boolean determining whether some shared data is active or inactive, i.e. shared location being enabled or disabled
+    /// Shared-location active/inactive flag.
     pub share_status: bool,
-    /// Boolean determining the direction shared data was sent; `false` indicates it was sent from the database owner, `true` indicates it was sent to the database owner
+    /// Shared-location direction flag.
     pub share_direction: Option<bool>,
-    /// If the message updates the [`display_name`](crate::tables::chat::Chat::display_name) of the chat, this field will be populated
+    /// Group title carried by group-name-change messages.
     pub group_title: Option<String>,
-    /// If the message modified for a group, this will be nonzero
+    /// Group action code.
     pub group_action_type: i32,
-    /// The message GUID of a message associated with this one
+    /// GUID of the message this row references.
     pub associated_message_guid: Option<String>,
-    /// The numeric type code for the associated message, used to determine message variant
+    /// Type code for the associated message, used by [`variant`](Self::variant).
     pub associated_message_type: Option<i32>,
     /// The [bundle ID](https://developer.apple.com/help/app-store-connect/reference/app-bundle-information) of the app that generated the [`AppMessage`](crate::message_types::app::AppMessage)
     pub balloon_bundle_id: Option<String>,
-    /// Intermediate data for determining the [`expressive`](crate::message_types::expressives) of a message
+    /// Expressive-send identifier used by [`get_expressive`](Self::get_expressive).
     pub expressive_send_style_id: Option<String>,
     /// Indicates the first message in a thread of replies in [`get_replies()`](crate::tables::messages::Message::get_replies)
     pub thread_originator_guid: Option<String>,
-    /// Indicates the part of a message a reply is pointing to
+    /// Body part index targeted by a reply.
     pub thread_originator_part: Option<String>,
-    /// The date the message was most recently edited
+    /// Raw timestamp for the most recent edit.
     pub date_edited: i64,
-    /// If present, this is the emoji associated with a custom emoji tapback
+    /// Emoji associated with a custom emoji tapback.
     pub associated_message_emoji: Option<String>,
-    /// The [`rowid`](crate::tables::chat::Chat::rowid) of the chat the message belongs to
+    /// The [`rowid`](crate::tables::chat::Chat::rowid) of the chat this message belongs to.
+    ///
+    /// `None` for a recovered deleted message; most callers should prefer
+    /// [`chat_rowid()`](Self::chat_rowid).
     pub chat_id: Option<i32>,
-    /// The number of attached files included in the message
+    /// Number of attached files included in the message.
     pub num_attachments: i32,
-    /// The [`rowid`](crate::tables::chat::Chat::rowid) of the chat the message was deleted from
+    /// The [`rowid`](crate::tables::chat::Chat::rowid) of the chat the message was deleted from.
+    ///
+    /// Most callers should prefer [`chat_rowid()`](Self::chat_rowid).
     pub deleted_from: Option<i32>,
-    /// The number of replies to the message
+    /// Number of replies to the message.
     pub num_replies: i32,
+    /// Raw message filter category code, read by [`filter_action`](Self::filter_action).
+    pub filter_action: Option<i32>,
+    /// Raw message filter subcategory code. This field has no parsed representation.
+    pub filter_sub_action: Option<i32>,
     /// The components of the message body, parsed by a [`TypedStreamDeserializer`] or [`streamtyped::parse()`]
     pub components: Vec<BubbleComponent>,
-    /// The components of the message that may or may not have been edited or unsent
+    /// Parsed edit/unsent metadata from `message_summary_info`.
     pub edited_parts: Option<EditedMessage>,
 }
 
-/// The result of parsing a message body via [`Message::parse_body()`].
-///
-/// Use [`Message::apply_body()`] to apply the parsed body back to the message:
-///
-/// ```no_run
-/// # use imessage_database::tables::{messages::Message, table::get_connection};
-/// # use imessage_database::util::dirs::default_db_path;
-/// # let conn = get_connection(&default_db_path()).unwrap();
-/// # let mut message = Message::from_guid("example", &conn).unwrap();
-/// if let Ok(body) = message.parse_body(&conn) {
-///     message.apply_body(body);
-/// }
-/// ```
-#[derive(Debug)]
-#[must_use]
-pub struct ParsedBody {
-    /// The text content of the message
-    pub text: Option<String>,
-    /// The components that make up the message body
-    pub components: Vec<BubbleComponent>,
-    /// The components of the message that may have been edited or unsent
-    pub edited_parts: Option<EditedMessage>,
-    /// The resolved balloon bundle ID, which may differ from the original
-    pub balloon_bundle_id: Option<String>,
-}
-
-// MARK: Table
-impl Table for Message {
-    fn from_row(row: &Row) -> Result<Message> {
-        Self::from_row_idx(row).or_else(|_| Self::from_row_named(row))
+// MARK: Rows
+impl Message {
+    /// Resolve the column layout after the first step, then deserialize every
+    /// row by ordinal. Pass either a [`rusqlite::Statement`] or a
+    /// [`rusqlite::CachedStatement`] (via deref coercion).
+    ///
+    /// If a required column is absent, return [`TableError::QueryError`] for
+    /// every row. Failed layout resolutions are not cached: retry resolution
+    /// after each step.
+    ///
+    /// Resolve through the first [`Row`](rusqlite::Row) to use metadata after
+    /// `sqlite3_step`: if the schema changed after preparation, the statement
+    /// may be recompiled during that step.
+    pub fn rows<'stmt, P: Params>(
+        stmt: &'stmt mut Statement<'_>,
+        params: P,
+    ) -> Result<impl Iterator<Item = Result<Self, TableError>> + 'stmt, TableError>
+    where
+        Self: 'stmt,
+    {
+        let mut layout = None;
+        let mapped = stmt.query_map(params, move |row| {
+            let columns = match layout.as_ref() {
+                Some(columns) => columns,
+                None => layout.insert(MessageColumns::resolve(row.as_ref())?),
+            };
+            Ok(Self::from_row_mapped(row, columns))
+        })?;
+        Ok(mapped.map(flatten_row))
     }
 
-    /// Convert data from the messages table to native Rust data structures, falling back to
-    /// more compatible queries to ensure compatibility with older database schemas
-    fn get(db: &'_ Connection) -> Result<CachedStatement<'_>, TableError> {
-        Ok(db
-            .prepare_cached(&ios_16_newer_query(None))
-            .or_else(|_| db.prepare_cached(&ios_14_15_query(None)))
-            .or_else(|_| db.prepare_cached(&ios_13_older_query(None)))?)
+    /// Resolve the stepped row's column layout, then deserialize by ordinal.
+    /// Return [`TableError::QueryError`] if no row is found, a required column
+    /// is absent, or deserialization fails.
+    pub fn row<P: Params>(stmt: &mut Statement<'_>, params: P) -> Result<Self, TableError> {
+        flatten_row(stmt.query_row(params, |row| {
+            let columns = MessageColumns::resolve(row.as_ref())?;
+            Ok(Self::from_row_mapped(row, &columns))
+        }))
     }
 }
 
 // MARK: Diagnostic
 impl Message {
-    /// Compute diagnostic data for the Messages table
+    /// Compute diagnostic data for the `message` table.
     ///
     /// # Example
     ///
@@ -293,13 +351,15 @@ impl Message {
     /// use imessage_database::tables::table::get_connection;
     /// use imessage_database::tables::messages::Message;
     ///
-    /// let db_path = default_db_path();
+    /// let db_path = default_db_path().unwrap();
     /// let conn = get_connection(&db_path).unwrap();
     /// Message::run_diagnostic(&conn);
     /// ```
     pub fn run_diagnostic(db: &Connection) -> Result<MessageDiagnostic, TableError> {
-        let mut messages_without_chat = db.prepare(&format!(
-            "
+        let messages_without_chat = count_query(
+            db,
+            &format!(
+                "
             SELECT
                 COUNT(m.rowid)
             FROM
@@ -310,16 +370,13 @@ impl Message {
             ORDER BY
                 m.date
             "
-        ))?;
+            ),
+        )?;
 
-        let messages_without_chat = messages_without_chat
-            .query_row([], |r| r.get::<_, i64>(0))
-            .ok()
-            .and_then(|count| usize::try_from(count).ok())
-            .unwrap_or(0);
-
-        let mut messages_in_more_than_one_chat_q = db.prepare(&format!(
-            "
+        let messages_in_multiple_chats = count_query(
+            db,
+            &format!(
+                "
             SELECT
                 COUNT(*)
             FROM (
@@ -331,38 +388,32 @@ impl Message {
                 message_id
             HAVING c > 1);
             "
-        ))?;
+            ),
+        )?;
 
-        let messages_in_multiple_chats = messages_in_more_than_one_chat_q
-            .query_row([], |r| r.get::<_, i64>(0))
-            .ok()
-            .and_then(|count| usize::try_from(count).ok())
-            .unwrap_or(0);
-
-        let mut messages_count = db.prepare(&format!(
-            "
+        let total_messages = count_query(
+            db,
+            &format!(
+                "
             SELECT
                 COUNT(rowid)
             FROM
                 {MESSAGE}
             "
-        ))?;
+            ),
+        )?;
 
-        let total_messages = messages_count
-            .query_row([], |r| r.get::<_, i64>(0))
-            .ok()
-            .and_then(|count| usize::try_from(count).ok())
-            .unwrap_or(0);
+        // Recently deleted messages are stored in a separate table when present.
+        let recoverable_messages = if table_exists(db, RECENTLY_DELETED)? {
+            Some(count_query(
+                db,
+                &format!("SELECT COUNT(*) FROM {RECENTLY_DELETED}"),
+            )?)
+        } else {
+            None
+        };
 
-        // Count recoverable (recently deleted) messages
-        let recoverable_messages = db
-            .prepare(&format!("SELECT COUNT(*) FROM {RECENTLY_DELETED}"))
-            .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
-            .ok()
-            .and_then(|count| usize::try_from(count).ok())
-            .unwrap_or(0);
-
-        // Get the date range of messages in the database
+        // The date range is nullable when the message table is empty.
         let mut date_range = db.prepare(&format!("SELECT MIN(date), MAX(date) FROM {MESSAGE}"))?;
         let (first_message_date, last_message_date): (Option<i64>, Option<i64>) = date_range
             .query_row([], |r| Ok((r.get(0).ok(), r.get(1).ok())))
@@ -380,10 +431,8 @@ impl Message {
 }
 
 // MARK: Cache
-impl Cacheable for Message {
-    type K = String;
-    type V = HashMap<usize, Vec<Self>>;
-    /// Used for tapbacks that do not exist in a foreign key table
+impl Message {
+    /// Cache tapback messages by target message GUID and body component index.
     ///
     /// Builds a map like:
     ///
@@ -396,51 +445,41 @@ impl Cacheable for Message {
     /// }
     /// ```
     ///
-    /// Where the `0` and `1` are the tapback indexes in the body of the message mapped by `message_guid`
-    fn cache(db: &Connection) -> Result<HashMap<Self::K, Self::V>, TableError> {
-        // Create cache for user IDs
-        let mut map: HashMap<Self::K, Self::V> = HashMap::new();
+    /// The `0` and `1` keys are component indexes in the target message body.
+    /// Return an empty map without querying if `associated_message_guid` is
+    /// absent from the schema.
+    pub fn tapbacks_by_target(
+        db: &Connection,
+        capabilities: &Capabilities,
+    ) -> Result<HashMap<String, HashMap<usize, Vec<Message>>>, TableError> {
+        let mut map: HashMap<String, HashMap<usize, Vec<Message>>> = HashMap::new();
 
-        // Create query
-        let statement = db.prepare(&format!(
-            "SELECT
-                 {COLS},
-                 c.chat_id,
-                 (SELECT COUNT(*) FROM {MESSAGE_ATTACHMENT_JOIN} a WHERE m.ROWID = a.message_id) as num_attachments,
-                 NULL as deleted_from,
-                 0 as num_replies
-             FROM
-                 {MESSAGE} as m
-             LEFT JOIN {CHAT_MESSAGE_JOIN} as c ON m.ROWID = c.message_id
-             WHERE m.associated_message_guid IS NOT NULL
-            "
-        )).or_else(|_| db.prepare(&format!(
-            "SELECT
-                 *,
-                 c.chat_id,
-                 (SELECT COUNT(*) FROM {MESSAGE_ATTACHMENT_JOIN} a WHERE m.ROWID = a.message_id) as num_attachments,
-                 NULL as deleted_from,
-                 0 as num_replies
-             FROM
-                 {MESSAGE} as m
-             LEFT JOIN {CHAT_MESSAGE_JOIN} as c ON m.ROWID = c.message_id
-             WHERE m.associated_message_guid IS NOT NULL
-            "
-        )));
+        if !capabilities.associated_message_guids {
+            return Ok(map);
+        }
 
-        if let Ok(mut statement) = statement {
-            // Iterate over the messages and update the map
-            for message in Self::rows(&mut statement, [])? {
-                let message = message?;
-                if message.is_tapback()
-                    && let Some((idx, tapback_target_guid)) = message.clean_associated_guid()
-                {
-                    map.entry(tapback_target_guid.to_string())
-                        .or_insert_with(HashMap::new)
-                        .entry(idx)
-                        .or_insert_with(Vec::new)
-                        .push(message);
-                }
+        // The cache only maps each tapback to its target GUID and component
+        // index, and tapback rendering never reads a body, so this full scan
+        // skips the derived features' correlated subqueries and join and the
+        // body inputs' blob reads and typedstream decode.
+        let cache_capabilities = capabilities
+            .without_derived_features()
+            .without_body_inputs();
+        let mut statement = db.prepare_cached(&message_query(
+            &cache_capabilities,
+            Some("WHERE m.associated_message_guid IS NOT NULL"),
+        ))?;
+
+        for message in Self::rows(&mut statement, [])? {
+            let message = message?;
+            if message.is_tapback()
+                && let Some((idx, tapback_target_guid)) = message.clean_associated_guid()
+            {
+                map.entry(tapback_target_guid.to_string())
+                    .or_default()
+                    .entry(idx)
+                    .or_default()
+                    .push(message);
             }
         }
 
@@ -450,106 +489,26 @@ impl Cacheable for Message {
 
 // MARK: Impl
 impl Message {
-    /// Create a new [`Message`] from a [`Row`], using the fast indexed access method.
-    fn from_row_idx(row: &Row) -> Result<Message> {
-        Ok(Message {
-            rowid: row.get(0)?,
-            guid: row.get(1)?,
-            text: row.get(2).unwrap_or(None),
-            service: row.get(3).unwrap_or(None),
-            handle_id: row.get(4).unwrap_or(None),
-            destination_caller_id: row.get(5).unwrap_or(None),
-            subject: row.get(6).unwrap_or(None),
-            date: row.get(7)?,
-            date_read: row.get(8).unwrap_or(0),
-            date_delivered: row.get(9).unwrap_or(0),
-            is_from_me: row.get(10)?,
-            is_read: row.get(11).unwrap_or(false),
-            item_type: row.get(12).unwrap_or_default(),
-            other_handle: row.get(13).unwrap_or(None),
-            share_status: row.get(14).unwrap_or(false),
-            share_direction: row.get(15).unwrap_or(None),
-            group_title: row.get(16).unwrap_or(None),
-            group_action_type: row.get(17).unwrap_or(0),
-            associated_message_guid: row.get(18).unwrap_or(None),
-            associated_message_type: row.get(19).unwrap_or(None),
-            balloon_bundle_id: row.get(20).unwrap_or(None),
-            expressive_send_style_id: row.get(21).unwrap_or(None),
-            thread_originator_guid: row.get(22).unwrap_or(None),
-            thread_originator_part: row.get(23).unwrap_or(None),
-            date_edited: row.get(24).unwrap_or(0),
-            associated_message_emoji: row.get(25).unwrap_or(None),
-            chat_id: row.get(26).unwrap_or(None),
-            num_attachments: row.get(27)?,
-            deleted_from: row.get(28).unwrap_or(None),
-            num_replies: row.get(29)?,
-            components: vec![],
-            edited_parts: None,
-        })
-    }
-
-    /// Create a new [`Message`] from a [`Row`], using the slower, but more compatible, named access method.
-    fn from_row_named(row: &Row) -> Result<Message> {
-        Ok(Message {
-            rowid: row.get("rowid")?,
-            guid: row.get("guid")?,
-            text: row.get("text").unwrap_or(None),
-            service: row.get("service").unwrap_or(None),
-            handle_id: row.get("handle_id").unwrap_or(None),
-            destination_caller_id: row.get("destination_caller_id").unwrap_or(None),
-            subject: row.get("subject").unwrap_or(None),
-            date: row.get("date")?,
-            date_read: row.get("date_read").unwrap_or(0),
-            date_delivered: row.get("date_delivered").unwrap_or(0),
-            is_from_me: row.get("is_from_me")?,
-            is_read: row.get("is_read").unwrap_or(false),
-            item_type: row.get("item_type").unwrap_or_default(),
-            other_handle: row.get("other_handle").unwrap_or(None),
-            share_status: row.get("share_status").unwrap_or(false),
-            share_direction: row.get("share_direction").unwrap_or(None),
-            group_title: row.get("group_title").unwrap_or(None),
-            group_action_type: row.get("group_action_type").unwrap_or(0),
-            associated_message_guid: row.get("associated_message_guid").unwrap_or(None),
-            associated_message_type: row.get("associated_message_type").unwrap_or(None),
-            balloon_bundle_id: row.get("balloon_bundle_id").unwrap_or(None),
-            expressive_send_style_id: row.get("expressive_send_style_id").unwrap_or(None),
-            thread_originator_guid: row.get("thread_originator_guid").unwrap_or(None),
-            thread_originator_part: row.get("thread_originator_part").unwrap_or(None),
-            date_edited: row.get("date_edited").unwrap_or(0),
-            associated_message_emoji: row.get("associated_message_emoji").unwrap_or(None),
-            chat_id: row.get("chat_id").unwrap_or(None),
-            num_attachments: row.get("num_attachments")?,
-            deleted_from: row.get("deleted_from").unwrap_or(None),
-            num_replies: row.get("num_replies")?,
-            components: vec![],
-            edited_parts: None,
-        })
-    }
-
     // MARK: Text Gen
-    /// Parse the body of a message, deserializing it as [`typedstream`](crate::util::typedstream)
-    /// (and falling back to [`streamtyped`]) data if necessary.
+    /// Populate body fields from supplied bytes without reading the database.
     ///
-    /// This method performs pure parsing without mutating the message. Use [`Self::apply_body()`]
-    /// to apply the result back to the message.
+    /// `None` represents an absent or unreadable input. `has_payload` is the
+    /// non-nullness of `payload_data`, including non-blob values.
+    /// Edit-summary bytes are parsed only when [`Self::is_edited`] is true.
     ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use imessage_database::tables::{messages::Message, table::get_connection};
-    /// # use imessage_database::util::dirs::default_db_path;
-    /// # let conn = get_connection(&default_db_path()).unwrap();
-    /// # let mut message = Message::from_guid("example", &conn).unwrap();
-    /// if let Ok(body) = message.parse_body(&conn) {
-    ///     message.apply_body(body);
-    /// }
-    /// ```
-    pub fn parse_body(&self, db: &Connection) -> Result<ParsedBody, MessageError> {
-        // Parse the edited message data
+    /// Parsing is best effort: text recovery failures preserve parsed body
+    /// components and edit metadata.
+    pub(super) fn parse_body(
+        &mut self,
+        attributed_body: Option<&[u8]>,
+        message_summary_info: Option<&[u8]>,
+        has_payload: bool,
+    ) {
         let edited_parts = self
             .is_edited()
-            .then(|| self.message_summary_info(db))
+            .then_some(message_summary_info)
             .flatten()
+            .and_then(|bytes| Value::from_reader(Cursor::new(bytes)).ok())
             .as_ref()
             .and_then(|payload| EditedMessage::from_map(payload).ok());
 
@@ -558,36 +517,31 @@ impl Message {
         let mut components = vec![];
         let mut balloon_bundle_id = None;
 
-        // Grab the body data from the table
-        if let Some(body) = self.attributed_body(db) {
+        if let Some(body) = attributed_body {
             // Attempt to deserialize the typedstream data
-            let mut typedstream = TypedStreamDeserializer::new(&body);
+            let mut typedstream = TypedStreamDeserializer::new(body);
             match parse_body_typedstream(typedstream.iter_root().ok(), edited_parts.as_ref()) {
                 Some(parsed) => {
                     text = parsed.text;
 
-                    // Determine if the message is a single URL
+                    // Single-link messages can render as URL previews even
+                    // when `balloon_bundle_id` is missing.
                     let is_single_url = match &parsed.components[..] {
-                        [BubbleComponent::Text(text_attrs)] => match &text_attrs[..] {
-                            [TextAttributes { effects, .. }] => {
-                                matches!(&effects[..], [TextEffect::Link(_)])
+                        [BubbleComponent::Run(ranges)] => match &ranges[..] {
+                            [range] if range.attachment.is_none() => {
+                                matches!(&range.effects[..], [TextEffect::Link(_)])
                             }
                             _ => false,
                         },
                         _ => false,
                     };
 
-                    // If the message has a balloon bundle ID or is a single URL,
-                    // set the components to just the app component
+                    // App payloads render as a single app component.
                     if self.balloon_bundle_id.is_some() {
                         components = vec![BubbleComponent::App];
-                    } else if is_single_url
-                        && self.has_blob(db, MESSAGE, MESSAGE_PAYLOAD, self.rowid.into())
-                    {
-                        // This patch is to handle the case where a message is a single URL
-                        // but the `balloon_bundle_id` is not set.
-                        // This case can only hit if there was payload data provided for the preview,
-                        // but no `balloon_bundle_id` was set.
+                    } else if is_single_url && has_payload {
+                        // URL previews may omit `balloon_bundle_id` while still carrying
+                        // preview payload data.
                         balloon_bundle_id =
                             Some("com.apple.messages.URLBalloonProvider".to_string());
                         components = vec![BubbleComponent::App];
@@ -601,109 +555,65 @@ impl Message {
                 }
             }
 
-            // If neither typedstream nor self.text produced text, fall back to legacy streamtyped
+            // A failed legacy parse must not discard valid components or edit metadata.
             if text.is_none() {
-                text = Some(streamtyped::parse(body)?);
+                text = streamtyped::parse(body.to_vec()).ok();
             }
         }
 
-        // If there is still no text, try and use the existing text field on the message,
-        // which may be populated for older messages or those that failed to parse as typedstream
+        // Older message rows may already have the plain text field populated.
         let text = text.or_else(|| self.text.clone());
 
         // The balloon bundle ID can be set in the single URL case, otherwise it should fall back to the existing balloon bundle ID on the message
         let balloon_bundle_id = balloon_bundle_id.or_else(|| self.balloon_bundle_id.clone());
 
-        // If we got here, it means typedstream parsing failed, but we may be
-        // able to get components from the legacy parser
+        // If typedstream did not produce components, derive simple text ranges.
         if components.is_empty() && text.is_some() {
             components = parse_body_legacy(&text);
         }
 
-        // Return Ok if we have text or any meaningful non-text body data
-        // (e.g., Retracted components from fully-unsent messages, or edited_parts metadata)
-        if text.is_some() || !components.is_empty() || edited_parts.is_some() {
-            Ok(ParsedBody {
-                text,
-                components,
-                edited_parts,
-                balloon_bundle_id,
-            })
-        } else {
-            Err(MessageError::NoText)
-        }
-    }
-
-    /// Apply a [`ParsedBody`] to this message, setting its text, components,
-    /// edited parts, and balloon bundle ID.
-    pub fn apply_body(&mut self, body: ParsedBody) {
-        self.text = body.text;
-        self.components = body.components;
-        self.edited_parts = body.edited_parts;
-        self.balloon_bundle_id = body.balloon_bundle_id;
-    }
-
-    /// Generates the text using the legacy parser only, ignoring any typedstream data.
-    /// This is useful for messages that do not have typedstream data, such as those from older iOS versions.
-    ///
-    /// Warning: This method does not handle typedstream data and will not parse all message types correctly.
-    pub fn generate_text_legacy<'a>(
-        &'a mut self,
-        db: &'a Connection,
-    ) -> Result<&'a str, MessageError> {
-        // If the text is missing, try and query for it
-        if self.text.is_none()
-            && let Some(body) = self.attributed_body(db)
-        {
-            self.text = Some(streamtyped::parse(body)?);
-        }
-
-        // Fallback component parser as well
-        if self.components.is_empty() {
-            self.components = parse_body_legacy(&self.text);
-        }
-
-        self.text.as_deref().ok_or(MessageError::NoText)
+        self.text = text;
+        self.components = components;
+        self.edited_parts = edited_parts;
+        self.balloon_bundle_id = balloon_bundle_id;
     }
 
     // MARK: Dates
-    /// Calculates the date a message was written to the database.
+    /// Decode [`date`](Self::date) to an instant.
     ///
-    /// This field is stored as a unix timestamp with an epoch of `2001-01-01 00:00:00` in the local time zone
-    ///
-    /// `offset` can be provided by [`get_offset`](crate::util::dates::get_offset) or manually.
-    pub fn date(&self, offset: i64) -> Result<DateTime<Local>, MessageError> {
-        get_local_time(self.date, offset)
+    /// Stored as nanoseconds (seconds in older rows) since the Messages epoch,
+    /// `2001-01-01 00:00:00` UTC. Call `with_timezone()` to render in another zone.
+    pub fn date(&self) -> Result<DateTime<Utc>, MessageError> {
+        to_utc(self.date)
     }
 
-    /// Calculates the date a message was marked as delivered.
+    /// Decode [`date_delivered`](Self::date_delivered) to an instant.
     ///
-    /// This field is stored as a unix timestamp with an epoch of `2001-01-01 00:00:00` in the local time zone
-    ///
-    /// `offset` can be provided by [`get_offset`](crate::util::dates::get_offset) or manually.
-    pub fn date_delivered(&self, offset: i64) -> Result<DateTime<Local>, MessageError> {
-        get_local_time(self.date_delivered, offset)
+    /// Stored as nanoseconds (seconds in older rows) since the Messages epoch,
+    /// `2001-01-01 00:00:00` UTC. Call `with_timezone()` to render in another zone.
+    pub fn date_delivered(&self) -> Result<DateTime<Utc>, MessageError> {
+        to_utc(self.date_delivered)
     }
 
-    /// Calculates the date a message was marked as read.
+    /// Decode [`date_read`](Self::date_read) to an instant.
     ///
-    /// This field is stored as a unix timestamp with an epoch of `2001-01-01 00:00:00` in the local time zone
-    ///
-    /// `offset` can be provided by [`get_offset`](crate::util::dates::get_offset) or manually.
-    pub fn date_read(&self, offset: i64) -> Result<DateTime<Local>, MessageError> {
-        get_local_time(self.date_read, offset)
+    /// Stored as nanoseconds (seconds in older rows) since the Messages epoch,
+    /// `2001-01-01 00:00:00` UTC. Call `with_timezone()` to render in another zone.
+    pub fn date_read(&self) -> Result<DateTime<Utc>, MessageError> {
+        to_utc(self.date_read)
     }
 
-    /// Calculates the date a message was most recently edited.
+    /// Decode [`date_edited`](Self::date_edited) to an instant.
     ///
-    /// This field is stored as a unix timestamp with an epoch of `2001-01-01 00:00:00` in the local time zone
-    ///
-    /// `offset` can be provided by [`get_offset`](crate::util::dates::get_offset) or manually.
-    pub fn date_edited(&self, offset: i64) -> Result<DateTime<Local>, MessageError> {
-        get_local_time(self.date_edited, offset)
+    /// Stored as nanoseconds (seconds in older rows) since the Messages epoch,
+    /// `2001-01-01 00:00:00` UTC. Call `with_timezone()` to render in another zone.
+    pub fn date_edited(&self) -> Result<DateTime<Utc>, MessageError> {
+        to_utc(self.date_edited)
     }
 
-    /// Gets the time until the message was read. This can happen in two ways:
+    /// Calculate the elapsed time until the message was read or delivered.
+    ///
+    /// This can happen in two ways:
     ///
     /// - You received a message, then waited to read it
     /// - You sent a message, and the recipient waited to read it
@@ -715,88 +625,95 @@ impl Message {
     /// If more than one message has been sent in a thread before getting read,
     /// only the most recent message will get the tag.
     ///
-    /// `offset` can be provided by [`get_offset`](crate::util::dates::get_offset) or manually.
+    /// Use the calendar in `zone` to count whole years; see
+    /// [`readable_diff`](crate::util::dates::readable_diff).
     #[must_use]
-    pub fn time_until_read(&self, offset: i64) -> Option<String> {
+    pub fn time_until_read<Tz: TimeZone>(&self, zone: &Tz) -> Option<String> {
         // Message we received
         if !self.is_from_me && self.date_read != 0 && self.date != 0 {
-            return readable_diff(&self.date(offset).ok()?, &self.date_read(offset).ok()?);
+            return readable_diff(
+                &self.date().ok()?.with_timezone(zone),
+                &self.date_read().ok()?.with_timezone(zone),
+            );
         }
         // Message we sent
         else if self.is_from_me && self.date_delivered != 0 && self.date != 0 {
-            return readable_diff(&self.date(offset).ok()?, &self.date_delivered(offset).ok()?);
+            return readable_diff(
+                &self.date().ok()?.with_timezone(zone),
+                &self.date_delivered().ok()?.with_timezone(zone),
+            );
         }
         None
     }
 
     // MARK: Bools
-    /// `true` if the message is a response to a thread, else `false`
+    /// `true` when the message is a thread reply.
     #[must_use]
     pub fn is_reply(&self) -> bool {
         self.thread_originator_guid.is_some()
     }
 
-    /// `true` if the message is an [`Announcement`], else `false`
+    /// `true` when the message is an [`Announcement`].
     #[must_use]
     pub fn is_announcement(&self) -> bool {
         self.get_announcement().is_some()
     }
 
-    /// `true` if the message is a [`Tapback`] to another message, else `false`
+    /// `true` when the message is a [`Tapback`] to another message.
     #[must_use]
     pub fn is_tapback(&self) -> bool {
         matches!(self.variant(), Variant::Tapback(..))
     }
 
-    /// `true` if the message has an [`Expressive`], else `false`
+    /// `true` when the message has an [`Expressive`] send effect.
     #[must_use]
     pub fn is_expressive(&self) -> bool {
         self.expressive_send_style_id.is_some()
     }
 
-    /// `true` if the message has a [URL preview](crate::message_types::url), else `false`
+    /// `true` when the message has a [URL preview](crate::message_types::url).
     #[must_use]
     pub fn is_url(&self) -> bool {
         matches!(self.variant(), Variant::App(CustomBalloon::URL))
     }
 
-    /// `true` if the message is a [`HandwrittenMessage`](crate::message_types::handwriting::models::HandwrittenMessage), else `false`
+    /// `true` when the message is a [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage).
     #[must_use]
     pub fn is_handwriting(&self) -> bool {
         matches!(self.variant(), Variant::App(CustomBalloon::Handwriting))
     }
 
-    /// `true` if the message is a [`Digital Touch`](crate::message_types::digital_touch::models), else `false`
+    /// `true` when the message is a [`Digital Touch`](crate::message_types::digital_touch) message.
     #[must_use]
     pub fn is_digital_touch(&self) -> bool {
         matches!(self.variant(), Variant::App(CustomBalloon::DigitalTouch))
     }
 
-    /// `true` if the message is a Poll, else `false`
+    /// `true` when the message is a [`Poll`].
     #[must_use]
     pub fn is_poll(&self) -> bool {
         matches!(self.variant(), Variant::App(CustomBalloon::Polls))
     }
 
-    /// `true` if the message is a [`Poll`] vote, else `false`
+    /// `true` when the message is a [`PollVote`](crate::message_types::polls::PollVote).
     #[must_use]
     pub fn is_poll_vote(&self) -> bool {
         self.associated_message_type == Some(4000)
     }
 
-    /// `true` if the message adds a new option to a [`Poll`], else `false`
+    /// `true` when the message adds or updates poll options.
     #[must_use]
     pub fn is_poll_update(&self) -> bool {
         matches!(self.variant(), Variant::PollUpdate)
     }
 
-    /// `true` if the message was [`Edited`](crate::message_types::edited), else `false`
+    /// `true` when the message was [`edited`](crate::message_types::edited).
     #[must_use]
     pub fn is_edited(&self) -> bool {
         self.date_edited != 0
     }
 
-    /// `true` if the specified message component was [edited](crate::message_types::edited::EditStatus::Edited), else `false`
+    /// `true` when the specified message component was [edited](crate::message_types::edited::EditStatus::Edited).
     #[must_use]
     pub fn is_part_edited(&self, index: usize) -> bool {
         if let Some(edited_parts) = &self.edited_parts
@@ -807,7 +724,7 @@ impl Message {
         false
     }
 
-    /// `true` if all message components were [unsent](crate::message_types::edited::EditStatus::Unsent), else `false`
+    /// `true` when all message components were [unsent](crate::message_types::edited::EditStatus::Unsent).
     #[must_use]
     pub fn is_fully_unsent(&self) -> bool {
         self.edited_parts.as_ref().is_some_and(|ep| {
@@ -817,7 +734,7 @@ impl Message {
         })
     }
 
-    /// `true` if the message contains [`Attachment`](crate::tables::attachment::Attachment)s, else `false`
+    /// `true` when the message contains [`Attachment`](crate::tables::attachment::Attachment)s.
     ///
     /// Attachments can be queried with [`Attachment::from_message()`](crate::tables::attachment::Attachment::from_message).
     #[must_use]
@@ -825,25 +742,25 @@ impl Message {
         self.num_attachments > 0
     }
 
-    /// `true` if the message begins a thread, else `false`
+    /// `true` when the message begins a thread.
     #[must_use]
     pub fn has_replies(&self) -> bool {
         self.num_replies > 0
     }
 
-    /// `true` if the message indicates a sent audio message was kept, else `false`
+    /// `true` when the message indicates a sent audio message was kept.
     #[must_use]
     pub fn is_kept_audio_message(&self) -> bool {
         self.item_type == 5
     }
 
-    /// `true` if the message is a [SharePlay/FaceTime](crate::message_types::variants::Variant::SharePlay) message, else `false`
+    /// `true` when the message is a [SharePlay/FaceTime](crate::message_types::variants::Variant::SharePlay) message.
     #[must_use]
     pub fn is_shareplay(&self) -> bool {
         self.item_type == 6
     }
 
-    /// `true` if the message was sent by the database owner, else `false`
+    /// `true` when the message was sent by the database owner.
     #[must_use]
     pub fn is_from_me(&self) -> bool {
         // Share direction and other handle are only populated for shared location messages,
@@ -873,7 +790,7 @@ impl Message {
         }
     }
 
-    /// `true` if the message was deleted and is recoverable, else `false`
+    /// `true` when the message is present in the recoverable deleted-message table.
     ///
     /// Messages removed by deleting an entire conversation or by deleting a single message
     /// from a conversation are moved to a separate collection for up to 30 days. Messages
@@ -889,7 +806,18 @@ impl Message {
         self.deleted_from.is_some()
     }
 
-    /// `true` if the message was translated, else `false`. Only works on iOS 16+ databases.
+    /// The [`rowid`](crate::tables::chat::Chat::rowid) of the chat this message belongs to.
+    ///
+    /// A recovered deleted message has no `chat_message_join` row, so its
+    /// [`chat_id`](Self::chat_id) is `None` and [`deleted_from`](Self::deleted_from)
+    /// is the only reference to its chat. Resolve a message's chat through this
+    /// method so its transcript and attachments land in the same conversation.
+    #[must_use]
+    pub fn chat_rowid(&self) -> Option<i32> {
+        self.chat_id.or(self.deleted_from)
+    }
+
+    /// `true` when the message summary includes translation metadata.
     pub fn has_translation(&self, db: &Connection) -> bool {
         // `7472616E736C6174696F6E4C616E6775616765` -> "translationLanguage"
         // `7472616E736C6174656454657874` -> "translatedText"
@@ -909,7 +837,7 @@ impl Message {
         }
     }
 
-    /// Generates the [`Translation`] for the current message
+    /// Parse translation metadata for the message.
     pub fn get_translation(&self, db: &Connection) -> Result<Option<Translation>, MessageError> {
         if let Some(payload) = self.message_summary_info(db) {
             return Ok(Some(Translation::from_payload(&payload)?));
@@ -917,7 +845,7 @@ impl Message {
         Ok(None)
     }
 
-    /// Cache all message GUIDs that contain translation data. Only works on iOS 16+ databases.
+    /// Cache message GUIDs whose summaries include translation metadata.
     pub fn cache_translations(db: &Connection) -> Result<HashSet<String>, TableError> {
         // `7472616E736C6174696F6E4C616E6775616765` -> "translationLanguage"
         // `7472616E736C6174656454657874` -> "translatedText"
@@ -940,13 +868,13 @@ impl Message {
         Ok(guids)
     }
 
-    /// Get the group action for the current message
+    /// Parse the group action encoded by the message.
     #[must_use]
     pub fn group_action(&'_ self) -> Option<GroupAction<'_>> {
         GroupAction::from_message(self)
     }
 
-    /// Get the index of the part of a message a reply is pointing to
+    /// Parse the body component index targeted by a reply.
     fn get_reply_index(&self) -> usize {
         if let Some(parts) = &self.thread_originator_part {
             return match parts.split(':').next() {
@@ -958,7 +886,7 @@ impl Message {
     }
 
     // MARK: SQL
-    /// Generate the SQL `WHERE` clause described by a [`QueryContext`].
+    /// Build the SQL `WHERE` clause described by a [`QueryContext`].
     ///
     /// If `include_recoverable` is `true`, the filter includes messages from the recently deleted messages
     /// table that match the chat IDs. This allows recovery of deleted messages that are still
@@ -1008,42 +936,40 @@ impl Message {
         filters
     }
 
-    /// Get the number of messages in the database
+    /// Count messages matching the provided query context.
     ///
     /// # Example
     ///
     /// ```no_run
+    /// use imessage_database::tables::{
+    ///     capabilities::Capabilities,
+    ///     messages::Message,
+    ///     table::get_connection,
+    /// };
     /// use imessage_database::util::dirs::default_db_path;
-    /// use imessage_database::tables::table::get_connection;
-    /// use imessage_database::tables::messages::Message;
     /// use imessage_database::util::query_context::QueryContext;
     ///
-    /// let db_path = default_db_path();
+    /// let db_path = default_db_path().unwrap();
     /// let conn = get_connection(&db_path).unwrap();
+    /// let capabilities = Capabilities::determine(&conn).unwrap();
     /// let context = QueryContext::default();
-    /// Message::get_count(&conn, &context);
+    /// Message::get_count(&conn, &capabilities, &context);
     /// ```
-    pub fn get_count(db: &Connection, context: &QueryContext) -> Result<i64, TableError> {
+    pub fn get_count(
+        db: &Connection,
+        capabilities: &Capabilities,
+        context: &QueryContext,
+    ) -> Result<i64, TableError> {
+        // The unfiltered count skips the chat join: `chat_message_join` can
+        // associate one message with several chats, and every extra
+        // association would inflate `COUNT(*)`.
         let mut statement = if context.has_filters() {
+            let filters =
+                Self::generate_filter_statement(context, capabilities.recoverable_messages);
             db.prepare_cached(&format!(
-                "SELECT
-                     COUNT(*)
-                 FROM {MESSAGE} as m
-                 LEFT JOIN {CHAT_MESSAGE_JOIN} as c ON m.ROWID = c.message_id
-                 LEFT JOIN {RECENTLY_DELETED} as d ON m.ROWID = d.message_id
-                 {}",
-                Self::generate_filter_statement(context, true)
-            ))
-            .or_else(|_| {
-                db.prepare_cached(&format!(
-                    "SELECT
-                         COUNT(*)
-                     FROM {MESSAGE} as m
-                     LEFT JOIN {CHAT_MESSAGE_JOIN} as c ON m.ROWID = c.message_id
-                    {}",
-                    Self::generate_filter_statement(context, false)
-                ))
-            })?
+                "SELECT COUNT(*){}\n{filters}",
+                from_clause(capabilities)
+            ))?
         } else {
             db.prepare_cached(&format!("SELECT COUNT(*) FROM {MESSAGE}"))?
         };
@@ -1058,16 +984,20 @@ impl Message {
     /// # Example
     ///
     /// ```no_run
+    /// use imessage_database::tables::{
+    ///     capabilities::Capabilities,
+    ///     messages::Message,
+    ///     table::get_connection,
+    /// };
     /// use imessage_database::util::dirs::default_db_path;
-    /// use imessage_database::tables::table::get_connection;
-    /// use imessage_database::tables::{messages::Message, table::Table};
     /// use imessage_database::util::query_context::QueryContext;
     ///
-    /// let db_path = default_db_path();
+    /// let db_path = default_db_path().unwrap();
     /// let conn = get_connection(&db_path).unwrap();
+    /// let capabilities = Capabilities::determine(&conn).unwrap();
     /// let context = QueryContext::default();
     ///
-    /// let mut statement = Message::stream_rows(&conn, &context).unwrap();
+    /// let mut statement = Message::stream_rows(&conn, &capabilities, &context).unwrap();
     ///
     /// for message in Message::rows(&mut statement, []).unwrap() {
     ///     println!("{:#?}", message);
@@ -1075,28 +1005,16 @@ impl Message {
     /// ```
     pub fn stream_rows<'a>(
         db: &'a Connection,
+        capabilities: &Capabilities,
         context: &'a QueryContext,
     ) -> Result<CachedStatement<'a>, TableError> {
-        if !context.has_filters() {
-            return Self::get(db);
-        }
-        Ok(db
-            .prepare_cached(&ios_16_newer_query(Some(&Self::generate_filter_statement(
-                context, true,
-            ))))
-            .or_else(|_| {
-                db.prepare_cached(&ios_14_15_query(Some(&Self::generate_filter_statement(
-                    context, false,
-                ))))
-            })
-            .or_else(|_| {
-                db.prepare_cached(&ios_13_older_query(Some(&Self::generate_filter_statement(
-                    context, false,
-                ))))
-            })?)
+        let filters = context
+            .has_filters()
+            .then(|| Self::generate_filter_statement(context, capabilities.recoverable_messages));
+        prepare_message_query(db, capabilities, filters.as_deref())
     }
 
-    /// Clean and parse the associated message GUID for tapbacks and replies.
+    /// Parse the target body component index and GUID from `associated_message_guid`.
     ///
     /// Returns a tuple of (component index, message GUID) if present.
     #[must_use]
@@ -1117,7 +1035,7 @@ impl Message {
         None
     }
 
-    /// Parse the index of a tapback from it's associated GUID field
+    /// Parse the target body component index for a tapback.
     fn tapback_index(&self) -> usize {
         match self.clean_associated_guid() {
             Some((x, _)) => x,
@@ -1125,19 +1043,21 @@ impl Message {
         }
     }
 
-    /// Build a `HashMap` of message component index to messages that reply to that component
-    pub fn get_replies(&self, db: &Connection) -> Result<HashMap<usize, Vec<Self>>, TableError> {
+    /// Group replies by target body component index.
+    pub fn get_replies(
+        &self,
+        db: &Connection,
+        capabilities: &Capabilities,
+    ) -> Result<HashMap<usize, Vec<Self>>, TableError> {
         let mut out_h: HashMap<usize, Vec<Self>> = HashMap::new();
 
-        // No need to hit the DB if we know we don't have replies
+        // No need to hit the DB if we know we don't have replies. A nonzero
+        // `num_replies` also proves the schema has `thread_originator_guid`,
+        // so the filter below always prepares.
         if self.has_replies() {
             // Use a parameterized filter so the prepared statement can be cached/reused
             let filters = "WHERE m.thread_originator_guid = ?1";
-
-            // No iOS 13 and prior used here because `thread_originator_guid` is not present in that schema
-            let mut statement = db
-                .prepare_cached(&ios_16_newer_query(Some(filters)))
-                .or_else(|_| db.prepare_cached(&ios_14_15_query(Some(filters))))?;
+            let mut statement = prepare_message_query(db, capabilities, Some(filters))?;
 
             for message in Message::rows(&mut statement, [self.guid.as_str()])? {
                 let m = message?;
@@ -1155,19 +1075,21 @@ impl Message {
     }
 
     // MARK: Polls
-    /// Build a `Vec` of messages that vote on the parent poll
-    pub fn get_votes(&self, db: &Connection) -> Result<Vec<Self>, TableError> {
+    /// Load messages that vote on or update the parent poll.
+    pub fn get_votes(
+        &self,
+        db: &Connection,
+        capabilities: &Capabilities,
+    ) -> Result<Vec<Self>, TableError> {
         let mut out_v: Vec<Self> = Vec::new();
 
-        // No need to hit the DB if we know we don't have a poll
+        // No need to hit the DB if we know we don't have a poll. Polls carry
+        // app payload data, which postdates `associated_message_guid`, so the
+        // filter below always prepares.
         if self.is_poll() {
             // Use a parameterized filter so the prepared statement can be cached/reused
             let filters = "WHERE m.associated_message_guid = ?1";
-
-            // No iOS 13 and prior used here because `associated_message_guid` is not present in that schema
-            let mut statement = db
-                .prepare_cached(&ios_16_newer_query(Some(filters)))
-                .or_else(|_| db.prepare_cached(&ios_14_15_query(Some(filters))))?;
+            let mut statement = prepare_message_query(db, capabilities, Some(filters))?;
 
             for message in Message::rows(&mut statement, [self.guid.as_str()])? {
                 out_v.push(message?);
@@ -1177,18 +1099,21 @@ impl Message {
         Ok(out_v)
     }
 
-    /// If the message is a poll, attempt to parse and return it
-    pub fn as_poll(&self, db: &Connection) -> Result<Option<Poll>, MessageError> {
+    /// Parse this message as a poll, including vote counts and option updates.
+    pub fn as_poll(
+        &self,
+        db: &Connection,
+        capabilities: &Capabilities,
+    ) -> Result<Option<Poll>, MessageError> {
         if self.is_poll()
             && let Some(payload) = self.payload_data(db)
         {
             let mut poll = Poll::from_payload(&payload)?;
 
             // Get all votes associated with this poll
-            let votes = self.get_votes(db).unwrap_or_default();
+            let votes = self.get_votes(db, capabilities).unwrap_or_default();
 
-            // Subsequent updates to the poll are stored as messages that reference the original poll message
-            // so we need to find the latest message in the vector of votes and determine if it is an update
+            // Later poll-option updates are stored as messages referencing the original poll.
             for vote in votes.iter().rev() {
                 // The most recent non-vote message is the latest poll update
                 // and contains all of the possible options
@@ -1201,7 +1126,7 @@ impl Message {
                 }
             }
 
-            // Count all votes associated with this poll, ignoring any poll update messages in the process
+            // Poll update messages share the same association field but do not cast votes.
             for vote in &votes {
                 if vote.is_poll_vote()
                     && let Some(vote_payload) = vote.payload_data(db)
@@ -1210,7 +1135,6 @@ impl Message {
                 }
             }
 
-            // Return the final poll object
             return Ok(Some(poll));
         }
 
@@ -1218,10 +1142,10 @@ impl Message {
     }
 
     // MARK: Variant
-    /// Get the variant of a message, see [`variants`](crate::message_types::variants) for detail.
+    /// Classify the message using its associated-message fields and app balloon bundle ID.
     #[must_use]
     pub fn variant(&'_ self) -> Variant<'_> {
-        // Check if a message was edited first as those have special properties
+        // Edited messages expose their original type through `edited_parts`.
         if self.is_edited() {
             return Variant::Edited;
         }
@@ -1229,17 +1153,16 @@ impl Message {
         // Handle different types of associated message types
         if let Some(associated_message_type) = self.associated_message_type {
             match associated_message_type {
-                // Standard iMessages with either text or a message payload
+                // Standard iMessages with either text or an app payload.
                 0 | 2 | 3 => return self.get_app_variant().unwrap_or(Variant::Normal),
-                // Tapbacks (added or removed)
+                // Tapbacks, added or removed.
                 1000 | 2000..=2007 | 3000..=3007 => {
                     if let Some((action, tapback)) = self.get_tapback() {
                         return Variant::Tapback(self.tapback_index(), action, tapback);
                     }
                 }
-                // A vote was cast on a poll
+                // A vote was cast on a poll.
                 4000 => return Variant::Vote,
-                // Unknown
                 x => return Variant::Unknown(x),
             }
         }
@@ -1252,7 +1175,7 @@ impl Message {
         Variant::Normal
     }
 
-    /// Helper to determine app variants based on balloon bundle ID.
+    /// Classify app-message variants from the balloon bundle ID.
     #[must_use]
     fn get_app_variant(&self) -> Option<Variant<'_>> {
         let bundle_id = parse_balloon_bundle_id(self.balloon_bundle_id.as_deref())?;
@@ -1265,6 +1188,7 @@ impl Message {
             "com.apple.mobileslideshow.PhotosMessagesApp" => CustomBalloon::Slideshow,
             "com.apple.SafetyMonitorApp.SafetyMonitorMessages" => CustomBalloon::CheckIn,
             "com.apple.findmy.FindMyMessagesApp" => CustomBalloon::FindMy,
+            "com.apple.icloud.apps.messages.business.extension" => CustomBalloon::Business,
             "com.apple.messages.Polls" => {
                 // Special case: Check if this is the original poll or an update
                 if self
@@ -1282,7 +1206,7 @@ impl Message {
         Some(Variant::App(custom))
     }
 
-    /// Helper to determine tapback variants based on associated message type.
+    /// Classify tapback action and type from the associated message type.
     #[must_use]
     fn get_tapback(&self) -> Option<(TapbackAction, Tapback<'_>)> {
         match self.associated_message_type? {
@@ -1313,7 +1237,7 @@ impl Message {
         }
     }
 
-    /// Determine the type of announcement a message contains, if it contains one
+    /// Parse the announcement represented by this message.
     #[must_use]
     pub fn get_announcement(&'_ self) -> Option<Announcement<'_>> {
         if let Some(action) = self.group_action() {
@@ -1331,65 +1255,62 @@ impl Message {
         None
     }
 
-    /// Determine the service the message was sent from, i.e. iMessage, SMS, IRC, etc.
+    /// Parse the message service.
     #[must_use]
     pub fn service(&'_ self) -> Service<'_> {
         Service::from_name(self.service.as_deref())
     }
 
-    // MARK: BLOBs
-    /// Get a message's plist from the [`MESSAGE_PAYLOAD`] BLOB column
+    /// Parse the message's raw filter category.
     ///
-    /// Calling this hits the database, so it is expensive and should
-    /// only get invoked when needed.
+    /// A raw `0` maps to [`FilterAction::Unfiltered`]; an absent or `NULL` value
+    /// maps to `None`.
+    #[must_use]
+    pub fn filter_action(&self) -> Option<FilterAction> {
+        FilterAction::from_code(self.filter_action)
+    }
+
+    // MARK: BLOBs
+    /// Parse the [`MESSAGE_PAYLOAD`] `BLOB` column as a property list.
+    ///
+    /// Calling this reads a `BLOB` from the database.
     ///
     /// This column contains data used by iMessage app balloons and can be parsed with
     /// [`parse_ns_keyed_archiver()`](crate::util::plist::parse_ns_keyed_archiver).
     pub fn payload_data(&self, db: &Connection) -> Option<Value> {
-        Value::from_reader(self.get_blob(db, MESSAGE, MESSAGE_PAYLOAD, self.rowid.into())?).ok()
+        // Read the blob into memory first, then parse from a `Cursor`.
+        Value::from_reader(Cursor::new(self.raw_payload_data(db)?)).ok()
     }
 
-    /// Get a message's raw data from the [`MESSAGE_PAYLOAD`] BLOB column
+    /// Read the raw [`MESSAGE_PAYLOAD`] `BLOB` bytes.
     ///
-    /// Calling this hits the database, so it is expensive and should
-    /// only get invoked when needed.
+    /// Calling this reads a `BLOB` from the database.
     ///
     /// This column contains data used by [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage)s.
     pub fn raw_payload_data(&self, db: &Connection) -> Option<Vec<u8>> {
         let mut buf = Vec::new();
-        self.get_blob(db, MESSAGE, MESSAGE_PAYLOAD, self.rowid.into())?
+        open_blob(db, MESSAGE, MESSAGE_PAYLOAD, self.rowid.into())?
             .read_to_end(&mut buf)
             .ok()?;
         Some(buf)
     }
 
-    /// Get a message's plist from the [`MESSAGE_SUMMARY_INFO`] BLOB column
+    /// Parse the [`MESSAGE_SUMMARY_INFO`] `BLOB` column as a property list.
     ///
-    /// Calling this hits the database, so it is expensive and should
-    /// only get invoked when needed.
+    /// Calling this reads a `BLOB` from the database.
     ///
     /// This column contains data used by [`edited`](crate::message_types::edited) iMessages.
     pub fn message_summary_info(&self, db: &Connection) -> Option<Value> {
-        Value::from_reader(self.get_blob(db, MESSAGE, MESSAGE_SUMMARY_INFO, self.rowid.into())?)
-            .ok()
-    }
-
-    /// Get a message's [typedstream](crate::util::typedstream) from the [`ATTRIBUTED_BODY`] BLOB column
-    ///
-    /// Calling this hits the database, so it is expensive and should
-    /// only get invoked when needed.
-    ///
-    /// This column contains the message's body text with any other attributes.
-    pub fn attributed_body(&self, db: &Connection) -> Option<Vec<u8>> {
-        let mut body = vec![];
-        self.get_blob(db, MESSAGE, ATTRIBUTED_BODY, self.rowid.into())?
-            .read_to_end(&mut body)
-            .ok();
-        Some(body)
+        // Bulk-read the blob, then parse from memory.
+        let mut buf = Vec::new();
+        open_blob(db, MESSAGE, MESSAGE_SUMMARY_INFO, self.rowid.into())?
+            .read_to_end(&mut buf)
+            .ok()?;
+        Value::from_reader(Cursor::new(buf)).ok()
     }
 
     // MARK: Expressive
-    /// Determine which [`Expressive`] the message was sent with
+    /// Parse the expressive send effect.
     #[must_use]
     pub fn get_expressive(&'_ self) -> Expressive<'_> {
         match &self.expressive_send_style_id {
@@ -1435,33 +1356,39 @@ impl Message {
         }
     }
 
-    /// Create a message from a given GUID; useful for debugging
+    /// Query a single message by [`GUID`](Self::guid).
+    ///
+    /// The returned message includes parsed [`components`](Self::components)
+    /// and [`edited_parts`](Self::edited_parts) when available. Body parsing
+    /// failures preserve the row's metadata.
     ///
     /// # Example
     /// ```no_run
     /// use imessage_database::{
     ///     tables::{
+    ///         capabilities::Capabilities,
     ///         messages::Message,
     ///         table::get_connection,
     ///     },
     ///     util::dirs::default_db_path,
     /// };
     ///
-    /// let db_path = default_db_path();
+    /// let db_path = default_db_path().unwrap();
     /// let conn = get_connection(&db_path).unwrap();
+    /// let capabilities = Capabilities::determine(&conn).unwrap();
     ///
-    /// if let Ok(mut message) = Message::from_guid("example-guid", &conn) {
-    ///     if let Ok(body) = message.parse_body(&conn) {
-    ///         message.apply_body(body);
-    ///     }
-    ///     println!("{:#?}", message)
+    /// if let Ok(message) = Message::from_guid("example-guid", &conn, &capabilities) {
+    ///     println!("Text: {:?}", message.text);
+    ///     println!("Body components: {:#?}", message.components);
+    ///     println!("Edit history: {:#?}", message.edited_parts);
     /// }
-    ///```
-    pub fn from_guid(guid: &str, db: &Connection) -> Result<Self, TableError> {
-        let mut statement = db
-            .prepare_cached(&ios_16_newer_query(Some("WHERE m.guid = ?1")))
-            .or_else(|_| db.prepare_cached(&ios_14_15_query(Some("WHERE m.guid = ?1"))))
-            .or_else(|_| db.prepare_cached(&ios_13_older_query(Some("WHERE m.guid = ?1"))))?;
+    /// ```
+    pub fn from_guid(
+        guid: &str,
+        db: &Connection,
+        capabilities: &Capabilities,
+    ) -> Result<Self, TableError> {
+        let mut statement = prepare_message_query(db, capabilities, Some("WHERE m.guid = ?1"))?;
 
         Message::row(&mut statement, [guid])
     }
@@ -1471,7 +1398,7 @@ impl Message {
 #[cfg(test)]
 impl Message {
     #[must_use]
-    /// Create a blank test message with default values
+    /// Build a blank test message with default values.
     pub fn blank() -> Message {
         use std::vec;
 
@@ -1506,8 +1433,67 @@ impl Message {
             num_attachments: 0,
             deleted_from: None,
             num_replies: 0,
+            filter_action: None,
+            filter_sub_action: None,
             components: vec![],
             edited_parts: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use rusqlite::Connection;
+
+    use crate::tables::messages::Message;
+
+    fn diagnostic_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "
+            CREATE TABLE message (
+                ROWID INTEGER PRIMARY KEY,
+                date INTEGER
+            );
+            CREATE TABLE chat_message_join (
+                chat_id INTEGER,
+                message_id INTEGER
+            );
+            INSERT INTO message (ROWID, date) VALUES (1, 10), (2, 20);
+            INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, 1);
+            ",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn diagnostic_omits_recoverable_count_when_table_is_missing() {
+        let db = diagnostic_db();
+
+        let diagnostic = Message::run_diagnostic(&db).unwrap();
+
+        assert_eq!(diagnostic.total_messages, 2);
+        assert_eq!(diagnostic.messages_without_chat, 1);
+        assert_eq!(diagnostic.recoverable_messages, None);
+    }
+
+    #[test]
+    fn diagnostic_counts_recoverable_messages_when_table_exists() {
+        let db = diagnostic_db();
+        db.execute_batch(
+            "
+            CREATE TABLE chat_recoverable_message_join (
+                chat_id INTEGER,
+                message_id INTEGER
+            );
+            INSERT INTO chat_recoverable_message_join (chat_id, message_id) VALUES (1, 2);
+            ",
+        )
+        .unwrap();
+
+        let diagnostic = Message::run_diagnostic(&db).unwrap();
+
+        assert_eq!(diagnostic.recoverable_messages, Some(1));
     }
 }

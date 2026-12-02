@@ -30,6 +30,8 @@ export function installMockElectronAPI(overrides: Partial<MockElectronAPI> = {})
     revertBackupLocation: vi.fn().mockResolvedValue({ success: false, error: "not mocked" }),
     listStoredBackups: vi.fn().mockResolvedValue({ success: true, backups: [] }),
     deleteStoredBackup: vi.fn().mockResolvedValue({ success: true }),
+    getImageConverterStatus: vi.fn().mockResolvedValue({ needed: false, available: true }),
+    installImageConverter: vi.fn().mockResolvedValue({ success: true }),
     listContacts: vi.fn().mockResolvedValue({ success: true, contacts: [] }),
     runExporter: vi
       .fn()

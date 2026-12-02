@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { DevControls } from "./components/dev-controls";
 import { Header } from "./components/header";
+import { ImageConverterBanner } from "./components/image-converter-banner";
 import { InfoModal } from "./components/modals/info-modal";
 import { PermissionsModal } from "./components/modals/permissions-modal";
 import { SettingsModal } from "./components/modals/settings-modal";
@@ -33,6 +34,7 @@ export default function App() {
           onInfoClick={() => setShowInfo(true)}
         />
         <main className="flex-1">
+          <ImageConverterBanner />
           <Wizard platform={platform} />
         </main>
         <footer className="py-6 text-center text-sm text-slate-500">

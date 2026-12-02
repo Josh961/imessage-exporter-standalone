@@ -113,6 +113,16 @@ export type ListContactsResult =
   | { success: true; contacts: Contact[] }
   | { success: false; contacts?: never; error?: string; errorCode?: ExporterErrorCode };
 
+export interface ImageConverterStatus {
+  // False on platforms with a built-in converter (macOS)
+  needed: boolean;
+  available: boolean;
+}
+
+export type ImageConverterInstallResult =
+  | { success: true; error?: never }
+  | { success: false; error: string };
+
 export type WizardStep = 1 | 2 | 3 | 4;
 
 export interface WizardState {
@@ -166,6 +176,8 @@ export interface ElectronAPI {
     source: StoredBackupSource,
     folderName: string,
   ) => Promise<DeleteStoredBackupResult>;
+  getImageConverterStatus: () => Promise<ImageConverterStatus>;
+  installImageConverter: () => Promise<ImageConverterInstallResult>;
   listContacts: (inputFolder: string, options?: ListContactsOptions) => Promise<ListContactsResult>;
   runExporter: (exportParams: ExportParams) => Promise<ExportResult>;
   onExportProgress: (callback: (data: ExportProgress) => void) => () => void;

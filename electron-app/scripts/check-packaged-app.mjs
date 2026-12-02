@@ -238,6 +238,17 @@ if (packagedApps.length === 0) {
 for (const packagedApp of packagedApps) {
   const asarPath = path.join(resourcesDirFor(packagedApp), "app.asar");
   console.log(`Checking ${path.relative(appDir, asarPath)}...`);
+
+  // The NSIS install step and the in-app "Install ImageMagick" button both
+  // run this file; electron-builder does not fail the build if it is missing.
+  if (!packagedApp.endsWith(".app")) {
+    const imageMagickInstaller = path.join(packagedApp, "ImageMagick-installer.exe");
+    if (fs.existsSync(imageMagickInstaller)) {
+      console.log("✔ ImageMagick installer is bundled");
+    } else {
+      fail(`ImageMagick installer missing from the packaged app: ${imageMagickInstaller}`);
+    }
+  }
   if (!fs.existsSync(asarPath)) {
     fail(`app.asar not found at ${asarPath}`);
     continue;

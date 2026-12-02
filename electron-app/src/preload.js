@@ -38,6 +38,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
   deleteStoredBackup: (locationId, source, folderName) =>
     ipcRenderer.invoke("delete-stored-backup", locationId, source, folderName),
 
+  // Image converter operations
+  getImageConverterStatus: () => ipcRenderer.invoke("get-image-converter-status"),
+  installImageConverter: () => ipcRenderer.invoke("install-image-converter"),
+
   // iMessage exporter operations
   listContacts: (inputFolder, options) => ipcRenderer.invoke("list-contacts", inputFolder, options),
   runExporter: (exportParams) => ipcRenderer.invoke("run-exporter", exportParams),

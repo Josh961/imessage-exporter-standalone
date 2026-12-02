@@ -25,6 +25,12 @@ import {
   measureFolder,
   zipProgress,
 } from "./export-progress.mjs";
+import {
+  findBundledInstaller,
+  findMagickDirectory,
+  installImageMagick,
+  withDirectoryOnPath,
+} from "./image-converter.mjs";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -466,11 +472,35 @@ ipcMain.handle("delete-stored-backup", async (event, locationId, source, folderN
   }
 });
 
+// Image converter operations. Only Windows needs one installed: macOS converts
+// HEIC photos with its built-in sips.
+ipcMain.handle("get-image-converter-status", async () => {
+  if (process.platform !== "win32") return { needed: false, available: true };
+  return { needed: true, available: (await findMagickDirectory()) !== null };
+});
+
+let imageConverterInstall = null;
+ipcMain.handle("install-image-converter", () => {
+  if (process.platform !== "win32") return { success: true };
+  // One install at a time, however often the button is clicked
+  imageConverterInstall ??= (async () => {
+    try {
+      const installerPath = await findBundledInstaller(getImageMagickInstallerFolders());
+      return await installImageMagick({ installerPath });
+    } catch (error) {
+      return { success: false, error: error.message || "ImageMagick could not be installed." };
+    } finally {
+      imageConverterInstall = null;
+    }
+  })();
+  return imageConverterInstall;
+});
+
 // iMessage exporter operations
 ipcMain.handle("list-contacts", async (event, inputFolder, options = {}) => {
   const executablePath = getResourcePath();
   const chatDbPath = getChatDbPath(inputFolder);
-  const env = getExporterEnv(options.backupPassword);
+  const env = await getExporterEnv(options.backupPassword);
 
   return new Promise((resolve) => {
     // spawn streams output instead of buffering it like execFile, whose maxBuffer cap
@@ -592,6 +622,7 @@ ipcMain.handle("run-exporter", async (event, exportParams) => {
     const uniqueZipPath = await getUniqueZipPath(outputFolder);
     const executablePath = getResourcePath();
     const chatDbPath = getChatDbPath(inputFolder);
+    const exporterEnv = await getExporterEnv(backupPassword);
 
     let params = [];
     // Videos are skipped: the My Forever Books importer cannot use them and
@@ -625,7 +656,7 @@ ipcMain.handle("run-exporter", async (event, exportParams) => {
     });
 
     return new Promise((resolve) => {
-      const exportProcess = spawn(executablePath, params, { env: getExporterEnv(backupPassword) });
+      const exportProcess = spawn(executablePath, params, { env: exporterEnv });
       let stdout = "";
       let stderr = "";
 
@@ -778,11 +809,29 @@ ipcMain.handle("run-exporter", async (event, exportParams) => {
 });
 
 // Utility functions
-function getExporterEnv(backupPassword) {
-  if (!backupPassword) {
-    return process.env;
+async function getExporterEnv(backupPassword) {
+  let env = process.env;
+  if (process.platform === "win32") {
+    // The exporter only finds ImageMagick through PATH, which can be missing
+    // it right after an install, so point it at wherever magick.exe really is
+    try {
+      const magick = await findMagickDirectory();
+      if (magick && !magick.onPath) {
+        env = withDirectoryOnPath(env, magick.directory);
+      }
+    } catch {
+      // Not finding a converter must never block an export
+    }
   }
-  return { ...process.env, [BACKUP_PASSWORD_ENV]: backupPassword };
+  return backupPassword ? { ...env, [BACKUP_PASSWORD_ENV]: backupPassword } : env;
+}
+
+// electron-builder puts the ImageMagick installer next to the app executable
+// (win.extraFiles) and in the resources folder (extraResources)
+function getImageMagickInstallerFolders() {
+  return app.isPackaged
+    ? [path.dirname(process.execPath), process.resourcesPath]
+    : [path.join(__dirname, "..", "resources")];
 }
 
 function getExporterErrorCode(output) {

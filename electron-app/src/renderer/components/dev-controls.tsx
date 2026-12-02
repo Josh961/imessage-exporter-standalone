@@ -12,6 +12,10 @@ export function DevControls() {
     false,
   );
   const [devBackupEnabled, setDevBackupEnabled] = useLocalStorage("devBackupEnabled", true);
+  const [simulateMissingImageConverter, setSimulateMissingImageConverter] = useLocalStorage(
+    "simulateMissingImageConverter",
+    false,
+  );
 
   if (!import.meta.env.DEV) {
     return null;
@@ -84,6 +88,27 @@ export function DevControls() {
               >
                 <span
                   className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${devBackupEnabled ? "left-[22px]" : "left-0.5"}`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="font-medium text-slate-700">Missing photo converter</div>
+                <p className="text-xs text-slate-500">
+                  Show the ImageMagick install prompt. Installing is faked.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={simulateMissingImageConverter}
+                aria-label="Toggle missing photo converter simulation"
+                onClick={() => setSimulateMissingImageConverter(!simulateMissingImageConverter)}
+                className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${simulateMissingImageConverter ? "bg-amber-500" : "bg-slate-300"}`}
+              >
+                <span
+                  className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${simulateMissingImageConverter ? "left-[22px]" : "left-0.5"}`}
                 />
               </button>
             </div>

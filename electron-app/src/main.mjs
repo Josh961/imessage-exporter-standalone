@@ -31,6 +31,7 @@ import {
   installImageMagick,
   withDirectoryOnPath,
 } from "./image-converter.mjs";
+import { messagesSourceArgs, resolveMessagesSource } from "./messages-source.mjs";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -320,10 +321,7 @@ ipcMain.handle("save-last-output-folder", (event, folder) => store.set("lastOutp
 
 // Backup folder operations
 ipcMain.handle("get-default-messages-folder", () => {
-  if (process.platform === "darwin") {
-    return path.join(app.getPath("home"), "Library", "Messages");
-  }
-  return "";
+  return getDefaultMessagesFolder();
 });
 
 ipcMain.handle("scan-iphone-backups", async () => {
@@ -499,13 +497,13 @@ ipcMain.handle("install-image-converter", () => {
 // iMessage exporter operations
 ipcMain.handle("list-contacts", async (event, inputFolder, options = {}) => {
   const executablePath = getResourcePath();
-  const chatDbPath = getChatDbPath(inputFolder);
+  const source = await getMessagesSource(inputFolder);
   const env = await getExporterEnv(options.backupPassword);
 
   return new Promise((resolve) => {
     // spawn streams output instead of buffering it like execFile, whose maxBuffer cap
     // large contact lists exceed ("stdout maxBuffer length exceeded")
-    const listProcess = spawn(executablePath, ["-b", "-p", chatDbPath, "-n"], { env });
+    const listProcess = spawn(executablePath, ["-b", ...messagesSourceArgs(source), "-n"], { env });
     const stdoutChunks = [];
     const stderrChunks = [];
     let settled = false;
@@ -621,14 +619,14 @@ ipcMain.handle("run-exporter", async (event, exportParams) => {
     const uniqueTempFolder = await createUniqueFolder(outputFolder);
     const uniqueZipPath = await getUniqueZipPath(outputFolder);
     const executablePath = getResourcePath();
-    const chatDbPath = getChatDbPath(inputFolder);
+    const source = await getMessagesSource(inputFolder);
     const exporterEnv = await getExporterEnv(backupPassword);
 
     let params = [];
     // Videos are skipped: the My Forever Books importer cannot use them and
     // they are the only attachments large enough to bloat the upload.
     params.push("-f", "txt", "-c", "basic", "-b", "--skip-videos");
-    params.push("-p", chatDbPath, "-o", uniqueTempFolder);
+    params.push(...messagesSourceArgs(source), "-o", uniqueTempFolder);
     if (startDate) params.push("-s", startDate);
     if (endDate) params.push("-e", endDate);
 
@@ -912,14 +910,12 @@ async function createUniqueName(basePath, prefix, extension = "") {
   return { uniqueName, fullPath };
 }
 
-function getChatDbPath(inputPath) {
-  if (
-    process.platform === "darwin" &&
-    (inputPath.endsWith("Library/Messages") || inputPath.endsWith("Library/Messages/"))
-  ) {
-    return path.join(inputPath, "chat.db");
-  }
-  return inputPath;
+function getDefaultMessagesFolder() {
+  return process.platform === "darwin" ? path.join(app.getPath("home"), "Library", "Messages") : "";
+}
+
+function getMessagesSource(inputFolder) {
+  return resolveMessagesSource(inputFolder, { defaultMessagesFolder: getDefaultMessagesFolder() });
 }
 
 async function sanitizeFileNames(directory) {

@@ -223,7 +223,7 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
                       Custom input folder
                     </label>
                     <p className="mb-2 text-xs text-slate-500">
-                      Override the backup source with a custom folder.
+                      Choose an iPhone backup folder, or a Messages folder copied from a Mac.
                     </p>
                     <div className="flex gap-2">
                       <input

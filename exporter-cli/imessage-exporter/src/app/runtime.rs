@@ -23,7 +23,7 @@ use imessage_database::{
         table::{ME, get_db_size},
     },
     util::{
-        dates::{format as format_date, readable_diff, to_utc},
+        dates::{format as format_date, readable_diff, to_epoch_seconds, to_utc},
         size::format_file_size,
     },
 };
@@ -54,7 +54,9 @@ struct ListedChat {
     chat_ids: BTreeSet<i32>,
     participant_ids: BTreeSet<i32>,
     message_ids: HashSet<i32>,
+    /// Seconds since the Messages epoch.
     first_message_date: Option<i64>,
+    /// Seconds since the Messages epoch.
     last_message_date: Option<i64>,
     display_name: Option<String>,
     chat_identifier: Option<String>,
@@ -66,6 +68,8 @@ impl ListedChat {
             return;
         }
 
+        // Rows can mix seconds and nanoseconds, which do not compare directly
+        let message_date = to_epoch_seconds(message_date);
         self.first_message_date = Some(
             self.first_message_date
                 .map_or(message_date, |current| current.min(message_date)),
@@ -407,7 +411,10 @@ impl Config {
                     for handle_name in self.participants.values() {
                         let clean_handle = self.normalize_identifier(&handle_name.details);
                         let address_matches = handle_name.addresses.iter().any(|address| {
-                            self.identifiers_match(&clean_filter, &self.normalize_identifier(address))
+                            self.identifiers_match(
+                                &clean_filter,
+                                &self.normalize_identifier(address),
+                            )
                         });
                         if self.identifiers_match(&clean_filter, &clean_handle)
                             || address_matches
@@ -937,11 +944,7 @@ impl Config {
                     .or_else(|| chatroom.display_name())
                     .map(str::to_string);
             }
-            if entry
-                .chat_identifier
-                .as_ref()
-                .is_none_or(String::is_empty)
-            {
+            if entry.chat_identifier.as_ref().is_none_or(String::is_empty) {
                 entry.chat_identifier = Some(representative_chat.chat_identifier.clone());
             }
 
@@ -2034,6 +2037,17 @@ mod list_contacts_tests {
     use super::ListedChat;
 
     #[test]
+    fn listed_date_range_compares_seconds_with_nanoseconds() {
+        let mut chat = ListedChat::default();
+        chat.record_message(1, 508_852_800);
+        chat.record_message(2, 400_000_000_000_000_000);
+        chat.record_message(3, 600_000_000);
+
+        assert_eq!(chat.first_message_date, Some(400_000_000));
+        assert_eq!(chat.last_message_date, Some(600_000_000));
+    }
+
+    #[test]
     fn group_list_output_keeps_names_and_searchable_identifiers_separate() {
         let options = Options::fake_options(ExportType::Html);
         let mut app = Config::fake_app(options);
@@ -2079,8 +2093,7 @@ mod chat_filter_tests {
     #[test]
     fn can_generate_filter_string_multiple() {
         let mut options = Options::fake_options(ExportType::Html);
-        options.conversation_filter =
-            Some(String::from("Person 10;\"Person 11,Person 12\""));
+        options.conversation_filter = Some(String::from("Person 10;\"Person 11,Person 12\""));
 
         let mut app = Config::fake_app(options);
 
@@ -2229,12 +2242,6 @@ mod chat_filter_tests {
 
         assert!(app.options.query_context.selected_chat_ids.is_none());
         assert!(app.start().is_ok());
-        assert!(
-            !export_path.exists()
-                || std::fs::read_dir(&export_path)
-                    .unwrap()
-                    .next()
-                    .is_none()
-        );
+        assert!(!export_path.exists() || std::fs::read_dir(&export_path).unwrap().next().is_none());
     }
 }

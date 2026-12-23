@@ -16,6 +16,7 @@ import {
   relocateBackupLocation,
   revertBackupLocation,
 } from "./backup-location.mjs";
+import { dateRangeArgs } from "./date-range.mjs";
 import {
   cleanupProgress,
   completeProgress,
@@ -627,8 +628,7 @@ ipcMain.handle("run-exporter", async (event, exportParams) => {
     // they are the only attachments large enough to bloat the upload.
     params.push("-f", "txt", "-c", "basic", "-b", "--skip-videos");
     params.push(...messagesSourceArgs(source), "-o", uniqueTempFolder);
-    if (startDate) params.push("-s", startDate);
-    if (endDate) params.push("-e", endDate);
+    params.push(...dateRangeArgs(startDate, endDate));
 
     if (!isFullExport && selectedChatIds && selectedChatIds.length > 0) {
       params.push("--chat-ids", selectedChatIds.join(","));

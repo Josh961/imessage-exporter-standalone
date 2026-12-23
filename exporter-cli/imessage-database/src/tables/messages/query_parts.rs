@@ -109,7 +109,10 @@ mod tests {
     use crate::{
         tables::{capabilities::Capabilities, messages::Message},
         test_support::schema_db,
-        util::query_context::QueryContext,
+        util::{
+            dates::{TIMESTAMP_FACTOR, epoch_seconds_sql},
+            query_context::QueryContext,
+        },
     };
 
     #[test]
@@ -177,7 +180,8 @@ mod tests {
         let mut context = QueryContext::default();
         context.set_start("2020-01-01", &Utc).unwrap();
         context.set_selected_chat_ids(BTreeSet::from([1, 2, 3]));
-        let start_ns = context.start.unwrap();
+        let start = context.start.unwrap() / TIMESTAMP_FACTOR;
+        let date = epoch_seconds_sql("m.date");
 
         // With the table present, chat filters also match deleted rows.
         let db = schema_db(false, true, false);
@@ -185,7 +189,7 @@ mod tests {
         let filters =
             Message::generate_filter_statement(&context, capabilities.recoverable_messages);
         assert!(filters.contains(&format!(
-            "WHERE  m.date >= {start_ns} AND  (c.chat_id IN (1, 2, 3) OR d.chat_id IN (1, 2, 3))"
+            "WHERE  {date} >= {start} AND  (c.chat_id IN (1, 2, 3) OR d.chat_id IN (1, 2, 3))"
         )));
 
         // Without it, filtering against `d.chat_id` would fail to prepare.
@@ -194,7 +198,7 @@ mod tests {
         let filters =
             Message::generate_filter_statement(&context, capabilities.recoverable_messages);
         assert!(filters.contains(&format!(
-            "WHERE  m.date >= {start_ns} AND  c.chat_id IN (1, 2, 3)"
+            "WHERE  {date} >= {start} AND  c.chat_id IN (1, 2, 3)"
         )));
         assert!(!filters.contains("d.chat_id IN"));
     }

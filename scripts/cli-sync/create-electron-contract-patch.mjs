@@ -19,6 +19,11 @@ const explicitTag = positional[0];
 const tag = explicitTag || metadata?.tag;
 const force = options.has('--force');
 const contractFiles = [
+  'imessage-database/src/tables/messages/message.rs',
+  'imessage-database/src/tables/messages/query_parts.rs',
+  'imessage-database/src/tables/messages/tests/query_tests.rs',
+  'imessage-database/src/util/dates.rs',
+  'imessage-database/src/util/query_context.rs',
   'imessage-exporter/Cargo.toml',
   'imessage-exporter/src/app/compatibility/attachment_manager/manager.rs',
   'imessage-exporter/src/app/compatibility/backup.rs',

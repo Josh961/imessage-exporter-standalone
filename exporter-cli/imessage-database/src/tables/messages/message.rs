@@ -214,7 +214,7 @@ use crate::{
     },
     util::{
         bundle_id::parse_balloon_bundle_id,
-        dates::{readable_diff, to_utc},
+        dates::{TIMESTAMP_FACTOR, epoch_seconds_sql, readable_diff, to_utc},
         query_context::QueryContext,
         streamtyped,
     },
@@ -897,9 +897,14 @@ impl Message {
     ) -> String {
         let mut filters = String::with_capacity(128);
 
+        // Old databases store seconds and new ones nanoseconds, so compare
+        // both the column and the bounds in seconds
+        let message_seconds = epoch_seconds_sql("m.date");
+
         // Start date filter
         if let Some(start) = context.start {
-            let _ = write!(filters, " m.date >= {start}");
+            let start = start.div_euclid(TIMESTAMP_FACTOR);
+            let _ = write!(filters, " {message_seconds} >= {start}");
         }
 
         // End date filter
@@ -907,7 +912,8 @@ impl Message {
             if !filters.is_empty() {
                 filters.push_str(" AND ");
             }
-            let _ = write!(filters, " m.date <= {end}");
+            let end = end.div_euclid(TIMESTAMP_FACTOR);
+            let _ = write!(filters, " {message_seconds} < {end}");
         }
 
         // Chat ID filter, optionally including recoverable messages

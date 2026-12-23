@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { useWizard } from "../../context/wizard-context";
+import { formatMessageDate } from "../../lib/dates";
 import type { Contact } from "../../types";
 
 function formatPhoneNumber(phone: string): string {
@@ -13,19 +14,11 @@ function formatPhoneNumber(phone: string): string {
   return phone;
 }
 
-function formatDateRange(firstDate: string, lastDate: string): string {
-  const format = (dateStr: string) => {
-    const date = new Date(dateStr);
-    return date.toLocaleDateString("en-US", {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    });
-  };
+function formatDateRange(firstDate: string, lastDate: string): string | null {
+  const first = formatMessageDate(firstDate);
+  const last = formatMessageDate(lastDate);
 
-  const first = format(firstDate);
-  const last = format(lastDate);
-
+  if (!first || !last) return null;
   if (first === last) return first;
   return `${first} - ${last}`;
 }

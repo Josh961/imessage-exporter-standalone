@@ -1,3 +1,606 @@
+diff --git a/imessage-database/src/tables/messages/message.rs b/imessage-database/src/tables/messages/message.rs
+index 4891468..f6ab0e9 100644
+--- a/imessage-database/src/tables/messages/message.rs
++++ b/imessage-database/src/tables/messages/message.rs
+@@ -214,7 +214,7 @@ use crate::{
+     },
+     util::{
+         bundle_id::parse_balloon_bundle_id,
+-        dates::{readable_diff, to_utc},
++        dates::{TIMESTAMP_FACTOR, epoch_seconds_sql, readable_diff, to_utc},
+         query_context::QueryContext,
+         streamtyped,
+     },
+@@ -897,9 +897,14 @@ impl Message {
+     ) -> String {
+         let mut filters = String::with_capacity(128);
+ 
++        // Old databases store seconds and new ones nanoseconds, so compare
++        // both the column and the bounds in seconds
++        let message_seconds = epoch_seconds_sql("m.date");
++
+         // Start date filter
+         if let Some(start) = context.start {
+-            let _ = write!(filters, " m.date >= {start}");
++            let start = start.div_euclid(TIMESTAMP_FACTOR);
++            let _ = write!(filters, " {message_seconds} >= {start}");
+         }
+ 
+         // End date filter
+@@ -907,7 +912,8 @@ impl Message {
+             if !filters.is_empty() {
+                 filters.push_str(" AND ");
+             }
+-            let _ = write!(filters, " m.date <= {end}");
++            let end = end.div_euclid(TIMESTAMP_FACTOR);
++            let _ = write!(filters, " {message_seconds} < {end}");
+         }
+ 
+         // Chat ID filter, optionally including recoverable messages
+diff --git a/imessage-database/src/tables/messages/query_parts.rs b/imessage-database/src/tables/messages/query_parts.rs
+index 699863b..c311067 100644
+--- a/imessage-database/src/tables/messages/query_parts.rs
++++ b/imessage-database/src/tables/messages/query_parts.rs
+@@ -109,7 +109,10 @@ mod tests {
+     use crate::{
+         tables::{capabilities::Capabilities, messages::Message},
+         test_support::schema_db,
+-        util::query_context::QueryContext,
++        util::{
++            dates::{TIMESTAMP_FACTOR, epoch_seconds_sql},
++            query_context::QueryContext,
++        },
+     };
+ 
+     #[test]
+@@ -177,7 +180,8 @@ mod tests {
+         let mut context = QueryContext::default();
+         context.set_start("2020-01-01", &Utc).unwrap();
+         context.set_selected_chat_ids(BTreeSet::from([1, 2, 3]));
+-        let start_ns = context.start.unwrap();
++        let start = context.start.unwrap() / TIMESTAMP_FACTOR;
++        let date = epoch_seconds_sql("m.date");
+ 
+         // With the table present, chat filters also match deleted rows.
+         let db = schema_db(false, true, false);
+@@ -185,7 +189,7 @@ mod tests {
+         let filters =
+             Message::generate_filter_statement(&context, capabilities.recoverable_messages);
+         assert!(filters.contains(&format!(
+-            "WHERE  m.date >= {start_ns} AND  (c.chat_id IN (1, 2, 3) OR d.chat_id IN (1, 2, 3))"
++            "WHERE  {date} >= {start} AND  (c.chat_id IN (1, 2, 3) OR d.chat_id IN (1, 2, 3))"
+         )));
+ 
+         // Without it, filtering against `d.chat_id` would fail to prepare.
+@@ -194,7 +198,7 @@ mod tests {
+         let filters =
+             Message::generate_filter_statement(&context, capabilities.recoverable_messages);
+         assert!(filters.contains(&format!(
+-            "WHERE  m.date >= {start_ns} AND  c.chat_id IN (1, 2, 3)"
++            "WHERE  {date} >= {start} AND  c.chat_id IN (1, 2, 3)"
+         )));
+         assert!(!filters.contains("d.chat_id IN"));
+     }
+diff --git a/imessage-database/src/tables/messages/tests/query_tests.rs b/imessage-database/src/tables/messages/tests/query_tests.rs
+index abc5b98..4d437a3 100644
+--- a/imessage-database/src/tables/messages/tests/query_tests.rs
++++ b/imessage-database/src/tables/messages/tests/query_tests.rs
+@@ -3,7 +3,12 @@ mod exclude_recoverable_tests {
+     use chrono::Utc;
+     use std::collections::BTreeSet;
+ 
+-    use crate::{tables::messages::Message, util::query_context::QueryContext};
++    use crate::{
++        tables::messages::Message,
++        util::{dates::TIMESTAMP_FACTOR, query_context::QueryContext},
++    };
++
++    const DATE: &str = "CASE WHEN m.date >= 1000000000000 THEN m.date / 1000000000 ELSE m.date END";
+ 
+     #[test]
+     fn can_generate_filter_statement_empty() {
+@@ -17,20 +22,20 @@ mod exclude_recoverable_tests {
+     fn can_generate_filter_statement_start() {
+         let mut context = QueryContext::default();
+         context.set_start("2020-01-01", &Utc).unwrap();
+-        let start_ns = context.start.unwrap();
++        let start = context.start.unwrap() / TIMESTAMP_FACTOR;
+ 
+         let statement = Message::generate_filter_statement(&context, false);
+-        assert_eq!(statement, format!("WHERE  m.date >= {start_ns}"));
++        assert_eq!(statement, format!("WHERE  {DATE} >= {start}"));
+     }
+ 
+     #[test]
+     fn can_generate_filter_statement_end() {
+         let mut context = QueryContext::default();
+         context.set_end("2020-01-01", &Utc).unwrap();
+-        let end_ns = context.end.unwrap();
++        let end = context.end.unwrap() / TIMESTAMP_FACTOR;
+ 
+         let statement = Message::generate_filter_statement(&context, false);
+-        assert_eq!(statement, format!("WHERE  m.date <= {end_ns}"));
++        assert_eq!(statement, format!("WHERE  {DATE} < {end}"));
+     }
+ 
+     #[test]
+@@ -38,13 +43,13 @@ mod exclude_recoverable_tests {
+         let mut context = QueryContext::default();
+         context.set_start("2020-01-01", &Utc).unwrap();
+         context.set_end("2020-02-02", &Utc).unwrap();
+-        let start_ns = context.start.unwrap();
+-        let end_ns = context.end.unwrap();
++        let start = context.start.unwrap() / TIMESTAMP_FACTOR;
++        let end = context.end.unwrap() / TIMESTAMP_FACTOR;
+ 
+         let statement = Message::generate_filter_statement(&context, false);
+         assert_eq!(
+             statement,
+-            format!("WHERE  m.date >= {start_ns} AND  m.date <= {end_ns}")
++            format!("WHERE  {DATE} >= {start} AND  {DATE} < {end}")
+         );
+     }
+ 
+@@ -63,15 +68,13 @@ mod exclude_recoverable_tests {
+         context.set_start("2020-01-01", &Utc).unwrap();
+         context.set_end("2020-02-02", &Utc).unwrap();
+         context.set_selected_chat_ids(BTreeSet::from([1, 2, 3]));
+-        let start_ns = context.start.unwrap();
+-        let end_ns = context.end.unwrap();
++        let start = context.start.unwrap() / TIMESTAMP_FACTOR;
++        let end = context.end.unwrap() / TIMESTAMP_FACTOR;
+ 
+         let statement = Message::generate_filter_statement(&context, false);
+         assert_eq!(
+             statement,
+-            format!(
+-                "WHERE  m.date >= {start_ns} AND  m.date <= {end_ns} AND  c.chat_id IN (1, 2, 3)"
+-            )
++            format!("WHERE  {DATE} >= {start} AND  {DATE} < {end} AND  c.chat_id IN (1, 2, 3)")
+         );
+     }
+ 
+@@ -111,8 +114,8 @@ mod exclude_recoverable_tests {
+         context.set_end("2200-01-01", &Utc).unwrap();
+ 
+         let statement = Message::generate_filter_statement(&context, false);
+-        assert!(statement.contains("m.date >= "));
+-        assert!(statement.contains("m.date <= "));
++        assert!(statement.contains(&format!("{DATE} >= ")));
++        assert!(statement.contains(&format!("{DATE} < ")));
+     }
+ }
+ 
+@@ -121,7 +124,12 @@ mod include_recoverable_tests {
+     use chrono::Utc;
+     use std::collections::BTreeSet;
+ 
+-    use crate::{tables::messages::Message, util::query_context::QueryContext};
++    use crate::{
++        tables::messages::Message,
++        util::{dates::TIMESTAMP_FACTOR, query_context::QueryContext},
++    };
++
++    const DATE: &str = "CASE WHEN m.date >= 1000000000000 THEN m.date / 1000000000 ELSE m.date END";
+ 
+     #[test]
+     fn can_generate_filter_statement_chat_ids() {
+@@ -141,14 +149,14 @@ mod include_recoverable_tests {
+         context.set_start("2020-01-01", &Utc).unwrap();
+         context.set_end("2020-02-02", &Utc).unwrap();
+         context.set_selected_chat_ids(BTreeSet::from([1, 2, 3]));
+-        let start_ns = context.start.unwrap();
+-        let end_ns = context.end.unwrap();
++        let start = context.start.unwrap() / TIMESTAMP_FACTOR;
++        let end = context.end.unwrap() / TIMESTAMP_FACTOR;
+ 
+         let statement = Message::generate_filter_statement(&context, true);
+         assert_eq!(
+             statement,
+             format!(
+-                "WHERE  m.date >= {start_ns} AND  m.date <= {end_ns} AND  (c.chat_id IN (1, 2, 3) OR d.chat_id IN (1, 2, 3))"
++                "WHERE  {DATE} >= {start} AND  {DATE} < {end} AND  (c.chat_id IN (1, 2, 3) OR d.chat_id IN (1, 2, 3))"
+             )
+         );
+     }
+@@ -195,3 +203,125 @@ mod guid_query_tests {
+         assert!(!message.components.is_empty());
+     }
+ }
++
++#[cfg(test)]
++mod date_range_tests {
++    use chrono::{FixedOffset, TimeZone};
++    use rusqlite::Connection;
++
++    use crate::{
++        tables::{capabilities::Capabilities, messages::Message},
++        test_support::schema_db,
++        util::{
++            dates::{MESSAGES_EPOCH_UNIX_SECS, TIMESTAMP_FACTOR},
++            query_context::QueryContext,
++        },
++    };
++
++    fn zone() -> FixedOffset {
++        FixedOffset::west_opt(5 * 3600).unwrap()
++    }
++
++    /// Seconds since the Messages epoch for a wall-clock time in [`zone`].
++    fn seconds(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
++        zone()
++            .with_ymd_and_hms(year, month, day, hour, minute, second)
++            .unwrap()
++            .timestamp()
++            - MESSAGES_EPOCH_UNIX_SECS
++    }
++
++    /// Messages on either side of both ends of 2017-02-15 through 2017-12-31.
++    fn boundary_messages() -> [(&'static str, i64); 4] {
++        [
++            ("before", seconds(2017, 2, 14, 23, 59, 59)),
++            ("first", seconds(2017, 2, 15, 0, 0, 0)),
++            ("last", seconds(2017, 12, 31, 23, 59, 59)),
++            ("after", seconds(2018, 1, 1, 0, 0, 0)),
++        ]
++    }
++
++    fn insert(db: &Connection, guid: &str, date: i64) {
++        db.execute(
++            "INSERT INTO message (guid, date, is_from_me) VALUES (?1, ?2, 0)",
++            (guid, date),
++        )
++        .unwrap();
++        db.execute(
++            "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, ?1)",
++            [db.last_insert_rowid()],
++        )
++        .unwrap();
++    }
++
++    fn exported(db: &Connection, start: Option<&str>, end: Option<&str>) -> Vec<String> {
++        let mut context = QueryContext::default();
++        if let Some(start) = start {
++            context.set_start(start, &zone()).unwrap();
++        }
++        if let Some(end) = end {
++            context.set_end(end, &zone()).unwrap();
++        }
++
++        let capabilities = Capabilities::determine(db).unwrap();
++        let mut statement = Message::stream_rows(db, &capabilities, &context).unwrap();
++        let guids: Vec<String> = Message::rows(&mut statement, [])
++            .unwrap()
++            .map(|message| message.unwrap().guid)
++            .collect();
++
++        let count = Message::get_count(db, &capabilities, &context).unwrap();
++        assert_eq!(usize::try_from(count).unwrap(), guids.len());
++        guids
++    }
++
++    fn assert_boundaries(db: &Connection) {
++        assert_eq!(
++            exported(db, Some("2017-02-15"), None),
++            ["first", "last", "after"]
++        );
++        assert_eq!(
++            exported(db, None, Some("2018-01-01")),
++            ["before", "first", "last"]
++        );
++        assert_eq!(
++            exported(db, Some("2017-02-15"), Some("2018-01-01")),
++            ["first", "last"]
++        );
++        assert_eq!(
++            exported(db, Some("0001-01-01"), Some("9999-12-31")).len(),
++            4
++        );
++        assert!(exported(db, Some("2019-01-01"), None).is_empty());
++        assert!(exported(db, None, Some("2016-01-01")).is_empty());
++    }
++
++    #[test]
++    fn date_range_matches_second_timestamps() {
++        let db = schema_db(false, false, false);
++        for (guid, date) in boundary_messages() {
++            insert(&db, guid, date);
++        }
++        assert_boundaries(&db);
++    }
++
++    #[test]
++    fn date_range_matches_nanosecond_timestamps() {
++        let db = schema_db(false, false, false);
++        for (guid, date) in boundary_messages() {
++            // Sub-second precision must not move a message across a boundary
++            insert(&db, guid, date * TIMESTAMP_FACTOR + 999_999_999);
++        }
++        assert_boundaries(&db);
++    }
++
++    #[test]
++    fn date_range_matches_mixed_timestamps() {
++        let db = schema_db(false, false, false);
++        for (index, (guid, date)) in boundary_messages().into_iter().enumerate() {
++            let factor = if index < 2 { 1 } else { TIMESTAMP_FACTOR };
++            insert(&db, guid, date * factor);
++        }
++        assert_boundaries(&db);
++    }
++}
+diff --git a/imessage-database/src/util/dates.rs b/imessage-database/src/util/dates.rs
+index 4825156..b89fe29 100644
+--- a/imessage-database/src/util/dates.rs
++++ b/imessage-database/src/util/dates.rs
+@@ -23,6 +23,38 @@ pub const TIMESTAMP_FACTOR: i64 = 1_000_000_000;
+ /// Unix seconds at the Messages epoch, `2001-01-01 00:00:00 UTC`.
+ pub const MESSAGES_EPOCH_UNIX_SECS: i64 = 978_307_200;
+ 
++/// Smallest raw timestamp read as nanoseconds; anything lower is in seconds.
++const MIN_NANOSECOND_STAMP: i64 = 1_000_000_000_000;
++
++/// Normalize a raw Messages timestamp to whole seconds since the Messages epoch.
++///
++/// Databases written before macOS High Sierra and iOS 11 store seconds; newer
++/// ones store nanoseconds. Raw values are only comparable after normalizing.
++///
++/// # Example
++///
++/// ```
++/// use imessage_database::util::dates::to_epoch_seconds;
++///
++/// assert_eq!(to_epoch_seconds(674526582885055488), 674526582);
++/// assert_eq!(to_epoch_seconds(674526582), 674526582);
++/// ```
++#[must_use]
++pub fn to_epoch_seconds(stamp: i64) -> i64 {
++    if stamp >= MIN_NANOSECOND_STAMP {
++        stamp / TIMESTAMP_FACTOR
++    } else {
++        stamp
++    }
++}
++
++/// Build the SQL equivalent of [`to_epoch_seconds`] for a timestamp column.
++pub(crate) fn epoch_seconds_sql(column: &str) -> String {
++    format!(
++        "CASE WHEN {column} >= {MIN_NANOSECOND_STAMP} THEN {column} / {TIMESTAMP_FACTOR} ELSE {column} END"
++    )
++}
++
+ /// Decode a raw Messages timestamp to an instant.
+ ///
+ /// Interpret newer timestamps as nanoseconds since the Messages epoch and
+@@ -39,15 +71,7 @@ pub const MESSAGES_EPOCH_UNIX_SECS: i64 = 978_307_200;
+ /// assert_eq!(instant.timestamp(), 1652833782);
+ /// ```
+ pub fn to_utc(stamp: i64) -> Result<DateTime<Utc>, MessageError> {
+-    // Interpret newer timestamps as nanoseconds since 2001-01-01 and older
+-    // timestamps as seconds since the same epoch.
+-    let seconds_since_2001 = if stamp >= 1_000_000_000_000 {
+-        stamp / TIMESTAMP_FACTOR
+-    } else {
+-        stamp
+-    };
+-
+-    DateTime::from_timestamp(seconds_since_2001 + MESSAGES_EPOCH_UNIX_SECS, 0)
++    DateTime::from_timestamp(to_epoch_seconds(stamp) + MESSAGES_EPOCH_UNIX_SECS, 0)
+         .ok_or(MessageError::InvalidTimestamp(stamp))
+ }
+ 
+diff --git a/imessage-database/src/util/query_context.rs b/imessage-database/src/util/query_context.rs
+index bf0c68d..fc09a22 100644
+--- a/imessage-database/src/util/query_context.rs
++++ b/imessage-database/src/util/query_context.rs
+@@ -3,7 +3,7 @@
+ */
+ use std::collections::BTreeSet;
+ 
+-use chrono::TimeZone;
++use chrono::{Days, NaiveDate, NaiveTime, TimeDelta, TimeZone};
+ 
+ use crate::{
+     error::query_context::QueryContextError,
+@@ -15,7 +15,7 @@ use crate::{
+ pub struct QueryContext {
+     /// Inclusive lower-bound timestamp for message dates.
+     pub start: Option<i64>,
+-    /// Inclusive upper-bound timestamp for message dates.
++    /// Exclusive upper-bound timestamp for message dates.
+     pub end: Option<i64>,
+     /// Handle row IDs included in the query.
+     pub selected_handle_ids: Option<BTreeSet<i32>>,
+@@ -48,7 +48,7 @@ impl QueryContext {
+         Ok(())
+     }
+ 
+-    /// Set the inclusive upper-bound date from `YYYY-MM-DD`.
++    /// Set the exclusive upper-bound date from `YYYY-MM-DD`.
+     ///
+     /// Use midnight on that date in `zone` as the bound.
+     ///
+@@ -124,10 +124,31 @@ impl QueryContext {
+             return None;
+         }
+ 
+-        let midnight = zone.with_ymd_and_hms(year, month, day, 0, 0, 0).single()?;
+-        let stamp = midnight.timestamp_nanos_opt().unwrap_or(0);
++        let day_start = Self::start_of_day(NaiveDate::from_ymd_opt(year, month, day)?, zone)?;
+ 
+-        Some(stamp - (MESSAGES_EPOCH_UNIX_SECS * TIMESTAMP_FACTOR))
++        // Saturate so a date outside the nanosecond range still sorts before
++        // or after every message.
++        Some((day_start - MESSAGES_EPOCH_UNIX_SECS).saturating_mul(TIMESTAMP_FACTOR))
++    }
++
++    /// Find the Unix timestamp of the first instant of `date` in `zone`.
++    ///
++    /// Clocks that change at midnight can repeat or skip it. Use the first
++    /// occurrence of a repeated midnight, and the end of the gap when midnight
++    /// is skipped.
++    fn start_of_day<Tz: TimeZone>(date: NaiveDate, zone: &Tz) -> Option<i64> {
++        const STEP: TimeDelta = TimeDelta::minutes(15);
++
++        let mut local = date.and_time(NaiveTime::MIN);
++        // A zone that crosses the date line can skip the whole day
++        let limit = local.checked_add_days(Days::new(2))?;
++        while local < limit {
++            if let Some(instant) = zone.from_local_datetime(&local).earliest() {
++                return Some(instant.timestamp());
++            }
++            local = local.checked_add_signed(STEP)?;
++        }
++        None
+     }
+ 
+     /// `true` when any filter is set.
+@@ -255,9 +276,14 @@ mod id_tests {
+ 
+ #[cfg(test)]
+ mod sanitize_tests {
+-    use chrono::Utc;
++    use chrono::{
++        FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc,
++    };
+ 
+-    use crate::util::query_context::QueryContext;
++    use crate::util::{
++        dates::{MESSAGES_EPOCH_UNIX_SECS, TIMESTAMP_FACTOR},
++        query_context::QueryContext,
++    };
+ 
+     #[test]
+     fn can_reject_bad_short() {
+@@ -283,6 +309,128 @@ mod sanitize_tests {
+         assert!(res.is_none());
+     }
+ 
++    #[test]
++    fn can_reject_day_missing_from_month() {
++        let res = QueryContext::sanitize_date("2021-02-29", &Utc);
++        assert!(res.is_none());
++    }
++
++    #[test]
++    fn dates_outside_nanosecond_range_saturate() {
++        assert_eq!(
++            QueryContext::sanitize_date("9999-12-31", &Utc),
++            Some(i64::MAX)
++        );
++        assert_eq!(
++            QueryContext::sanitize_date("0001-01-01", &Utc),
++            Some(i64::MIN)
++        );
++    }
++
++    /// A zone at UTC-3 that moves to UTC-2 at midnight on 2018-11-04, as Sao
++    /// Paulo did, and back at midnight on 2019-02-17.
++    #[derive(Clone, Copy, Debug)]
++    struct MidnightShift;
++
++    fn hours_west(hours: i32) -> FixedOffset {
++        FixedOffset::west_opt(hours * 3600).unwrap()
++    }
++
++    impl TimeZone for MidnightShift {
++        type Offset = FixedOffset;
++
++        fn from_offset(_: &FixedOffset) -> Self {
++            Self
++        }
++
++        fn offset_from_local_datetime(
++            &self,
++            local: &NaiveDateTime,
++        ) -> MappedLocalTime<FixedOffset> {
++            let candidates: Vec<FixedOffset> = [hours_west(2), hours_west(3)]
++                .into_iter()
++                .filter(|offset| self.offset_from_utc_datetime(&(*local - *offset)) == *offset)
++                .collect();
++            match candidates[..] {
++                [] => MappedLocalTime::None,
++                [only] => MappedLocalTime::Single(only),
++                [first, second, ..] => MappedLocalTime::Ambiguous(first, second),
++            }
++        }
++
++        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
++            let at = |year, month, day, hour| {
++                NaiveDate::from_ymd_opt(year, month, day)
++                    .unwrap()
++                    .and_hms_opt(hour, 0, 0)
++                    .unwrap()
++            };
++            if *utc >= at(2018, 11, 4, 3) && *utc < at(2019, 2, 17, 2) {
++                hours_west(2)
++            } else {
++                hours_west(3)
++            }
++        }
++
++        fn offset_from_local_date(&self, local: &NaiveDate) -> MappedLocalTime<FixedOffset> {
++            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
++        }
++
++        fn offset_from_utc_date(&self, utc: &NaiveDate) -> FixedOffset {
++            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
++        }
++    }
++
++    #[test]
++    fn day_without_midnight_starts_after_the_gap() {
++        // 00:00 to 01:00 does not exist, so the day starts at 03:00 UTC.
++        let expected = Utc.with_ymd_and_hms(2018, 11, 4, 3, 0, 0).unwrap();
++        assert_eq!(
++            QueryContext::sanitize_date("2018-11-04", &MidnightShift),
++            Some((expected.timestamp() - MESSAGES_EPOCH_UNIX_SECS) * TIMESTAMP_FACTOR)
++        );
++    }
++
++    #[test]
++    fn repeated_midnight_uses_first_occurrence() {
++        /// A zone where every local time occurs twice, one hour apart.
++        #[derive(Clone, Copy, Debug)]
++        struct Repeated;
++
++        impl TimeZone for Repeated {
++            type Offset = FixedOffset;
++
++            fn from_offset(_: &FixedOffset) -> Self {
++                Self
++            }
++
++            fn offset_from_local_datetime(
++                &self,
++                _: &NaiveDateTime,
++            ) -> MappedLocalTime<FixedOffset> {
++                MappedLocalTime::Ambiguous(hours_west(4), hours_west(5))
++            }
++
++            fn offset_from_utc_datetime(&self, _: &NaiveDateTime) -> FixedOffset {
++                hours_west(4)
++            }
++
++            fn offset_from_local_date(&self, _: &NaiveDate) -> MappedLocalTime<FixedOffset> {
++                MappedLocalTime::Ambiguous(hours_west(4), hours_west(5))
++            }
++
++            fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
++                hours_west(4)
++            }
++        }
++
++        let expected = Utc.with_ymd_and_hms(2020, 11, 1, 4, 0, 0).unwrap();
++        assert_eq!(
++            QueryContext::sanitize_date("2020-11-01", &Repeated),
++            Some((expected.timestamp() - MESSAGES_EPOCH_UNIX_SECS) * TIMESTAMP_FACTOR)
++        );
++    }
++
+     #[test]
+     fn can_reject_bad_data() {
+         let res = QueryContext::sanitize_date("2020-AB-CD", &Utc);
 diff --git a/imessage-exporter/Cargo.toml b/imessage-exporter/Cargo.toml
 index de93a74..b152e77 100644
 --- a/imessage-exporter/Cargo.toml
@@ -1018,7 +1621,7 @@ index dd9bf10..d2f4437 100644
      fn test_format_with_commas() {
          assert_eq!(format_with_commas(0), "0");
 diff --git a/imessage-exporter/src/app/runtime.rs b/imessage-exporter/src/app/runtime.rs
-index be4d3d4..5d1b3e9 100644
+index be4d3d4..f0482a1 100644
 --- a/imessage-exporter/src/app/runtime.rs
 +++ b/imessage-exporter/src/app/runtime.rs
 @@ -4,7 +4,7 @@
@@ -1038,7 +1641,16 @@ index be4d3d4..5d1b3e9 100644
      message_types::translation::Translation,
      tables::{
          attachment::Attachment,
-@@ -48,6 +49,38 @@ pub(crate) const ORPHANED: &str = "orphaned";
+@@ -22,7 +23,7 @@ use imessage_database::{
+         table::{ME, get_db_size},
+     },
+     util::{
+-        dates::{format as format_date, readable_diff, to_utc},
++        dates::{format as format_date, readable_diff, to_epoch_seconds, to_utc},
+         size::format_file_size,
+     },
+ };
+@@ -48,6 +49,42 @@ pub(crate) const ORPHANED: &str = "orphaned";
  /// Attachments directory name under the export root.
  pub(crate) const ATTACHMENTS_DIR: &str = "attachments";
  
@@ -1047,7 +1659,9 @@ index be4d3d4..5d1b3e9 100644
 +    chat_ids: BTreeSet<i32>,
 +    participant_ids: BTreeSet<i32>,
 +    message_ids: HashSet<i32>,
++    /// Seconds since the Messages epoch.
 +    first_message_date: Option<i64>,
++    /// Seconds since the Messages epoch.
 +    last_message_date: Option<i64>,
 +    display_name: Option<String>,
 +    chat_identifier: Option<String>,
@@ -1059,6 +1673,8 @@ index be4d3d4..5d1b3e9 100644
 +            return;
 +        }
 +
++        // Rows can mix seconds and nanoseconds, which do not compare directly
++        let message_date = to_epoch_seconds(message_date);
 +        self.first_message_date = Some(
 +            self.first_message_date
 +                .map_or(message_date, |current| current.min(message_date)),
@@ -1077,7 +1693,7 @@ index be4d3d4..5d1b3e9 100644
  // MARK: Config
  /// Cached application state used during export.
  pub struct Config {
-@@ -313,12 +346,19 @@ impl Config {
+@@ -313,12 +350,19 @@ impl Config {
              &chatroom_participants,
          );
  
@@ -1103,7 +1719,7 @@ index be4d3d4..5d1b3e9 100644
          eprintln!("Cache built!");
  
          Ok(Config {
-@@ -336,44 +376,186 @@ impl Config {
+@@ -336,44 +380,189 @@ impl Config {
      }
  
      // MARK: Filters
@@ -1142,7 +1758,10 @@ index be4d3d4..5d1b3e9 100644
 +                    for handle_name in self.participants.values() {
 +                        let clean_handle = self.normalize_identifier(&handle_name.details);
 +                        let address_matches = handle_name.addresses.iter().any(|address| {
-+                            self.identifiers_match(&clean_filter, &self.normalize_identifier(address))
++                            self.identifiers_match(
++                                &clean_filter,
++                                &self.normalize_identifier(address),
++                            )
 +                        });
 +                        if self.identifiers_match(&clean_filter, &clean_handle)
 +                            || address_matches
@@ -1309,7 +1928,7 @@ index be4d3d4..5d1b3e9 100644
      /// Log the number of handles and chats selected by the participant filter.
      fn log_filtered_handles_and_chats(&self) {
          if let (Some(selected_handle_ids), Some(selected_chat_ids)) = (
-@@ -651,18 +833,19 @@ impl Config {
+@@ -651,18 +840,19 @@ impl Config {
      }
  
      // MARK: Startup
@@ -1335,7 +1954,7 @@ index be4d3d4..5d1b3e9 100644
              }
  
              // Ensure the path we want to export to exists
-@@ -698,6 +881,249 @@ impl Config {
+@@ -698,6 +888,245 @@ impl Config {
          Ok(())
      }
  
@@ -1395,11 +2014,7 @@ index be4d3d4..5d1b3e9 100644
 +                    .or_else(|| chatroom.display_name())
 +                    .map(str::to_string);
 +            }
-+            if entry
-+                .chat_identifier
-+                .as_ref()
-+                .is_none_or(String::is_empty)
-+            {
++            if entry.chat_identifier.as_ref().is_none_or(String::is_empty) {
 +                entry.chat_identifier = Some(representative_chat.chat_identifier.clone());
 +            }
 +
@@ -1585,7 +2200,7 @@ index be4d3d4..5d1b3e9 100644
      /// Resolve the display name for a message sender.
      pub fn who<'a, 'b: 'a>(
          &'a self,
-@@ -1596,26 +2022,72 @@ mod directory_tests {
+@@ -1596,26 +2025,82 @@ mod directory_tests {
      }
  }
  
@@ -1599,6 +2214,17 @@ index be4d3d4..5d1b3e9 100644
 +    };
 +
 +    use super::ListedChat;
++
++    #[test]
++    fn listed_date_range_compares_seconds_with_nanoseconds() {
++        let mut chat = ListedChat::default();
++        chat.record_message(1, 508_852_800);
++        chat.record_message(2, 400_000_000_000_000_000);
++        chat.record_message(3, 600_000_000);
++
++        assert_eq!(chat.first_message_date, Some(400_000_000));
++        assert_eq!(chat.last_message_date, Some(600_000_000));
++    }
 +
 +    #[test]
 +    fn group_list_output_keeps_names_and_searchable_identifiers_separate() {
@@ -1648,8 +2274,7 @@ index be4d3d4..5d1b3e9 100644
      fn can_generate_filter_string_multiple() {
          let mut options = Options::fake_options(ExportType::Html);
 -        options.conversation_filter = Some(String::from("Person 10,Person 11,Person 12"));
-+        options.conversation_filter =
-+            Some(String::from("Person 10;\"Person 11,Person 12\""));
++        options.conversation_filter = Some(String::from("Person 10;\"Person 11,Person 12\""));
  
          let mut app = Config::fake_app(options);
  
@@ -1663,7 +2288,7 @@ index be4d3d4..5d1b3e9 100644
          app.participants.insert(13, Name::fake_name("Person 13")); // Excluded
  
          // Set the chatroom participant IDs
-@@ -1623,29 +2095,27 @@ mod chat_filter_tests {
+@@ -1623,29 +2108,27 @@ mod chat_filter_tests {
              participant.handle_ids.insert(*id);
          }
  
@@ -1702,7 +2327,7 @@ index be4d3d4..5d1b3e9 100644
  
          assert_eq!(
              app.options.query_context.selected_handle_ids,
-@@ -1653,7 +2123,7 @@ mod chat_filter_tests {
+@@ -1653,7 +2136,7 @@ mod chat_filter_tests {
          );
          assert_eq!(
              app.options.query_context.selected_chat_ids,
@@ -1711,7 +2336,7 @@ index be4d3d4..5d1b3e9 100644
          );
      }
  
-@@ -1675,29 +2145,21 @@ mod chat_filter_tests {
+@@ -1675,29 +2158,21 @@ mod chat_filter_tests {
              participant.handle_ids.insert(*id);
          }
  
@@ -1748,7 +2373,7 @@ index be4d3d4..5d1b3e9 100644
  
          assert_eq!(
              app.options.query_context.selected_handle_ids,
-@@ -1705,7 +2167,7 @@ mod chat_filter_tests {
+@@ -1705,7 +2180,7 @@ mod chat_filter_tests {
          );
          assert_eq!(
              app.options.query_context.selected_chat_ids,
@@ -1757,7 +2382,7 @@ index be4d3d4..5d1b3e9 100644
          );
      }
  
-@@ -1746,17 +2208,33 @@ mod chat_filter_tests {
+@@ -1746,17 +2221,27 @@ mod chat_filter_tests {
      }
  
      #[test]
@@ -1785,12 +2410,6 @@ index be4d3d4..5d1b3e9 100644
 -        assert!(matches!(app.start(), Err(RuntimeError::InvalidOptions(_))));
 +        assert!(app.options.query_context.selected_chat_ids.is_none());
 +        assert!(app.start().is_ok());
-+        assert!(
-+            !export_path.exists()
-+                || std::fs::read_dir(&export_path)
-+                    .unwrap()
-+                    .next()
-+                    .is_none()
-+        );
++        assert!(!export_path.exists() || std::fs::read_dir(&export_path).unwrap().next().is_none());
      }
  }

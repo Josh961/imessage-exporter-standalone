@@ -23,6 +23,38 @@ pub const TIMESTAMP_FACTOR: i64 = 1_000_000_000;
 /// Unix seconds at the Messages epoch, `2001-01-01 00:00:00 UTC`.
 pub const MESSAGES_EPOCH_UNIX_SECS: i64 = 978_307_200;
 
+/// Smallest raw timestamp read as nanoseconds; anything lower is in seconds.
+const MIN_NANOSECOND_STAMP: i64 = 1_000_000_000_000;
+
+/// Normalize a raw Messages timestamp to whole seconds since the Messages epoch.
+///
+/// Databases written before macOS High Sierra and iOS 11 store seconds; newer
+/// ones store nanoseconds. Raw values are only comparable after normalizing.
+///
+/// # Example
+///
+/// ```
+/// use imessage_database::util::dates::to_epoch_seconds;
+///
+/// assert_eq!(to_epoch_seconds(674526582885055488), 674526582);
+/// assert_eq!(to_epoch_seconds(674526582), 674526582);
+/// ```
+#[must_use]
+pub fn to_epoch_seconds(stamp: i64) -> i64 {
+    if stamp >= MIN_NANOSECOND_STAMP {
+        stamp / TIMESTAMP_FACTOR
+    } else {
+        stamp
+    }
+}
+
+/// Build the SQL equivalent of [`to_epoch_seconds`] for a timestamp column.
+pub(crate) fn epoch_seconds_sql(column: &str) -> String {
+    format!(
+        "CASE WHEN {column} >= {MIN_NANOSECOND_STAMP} THEN {column} / {TIMESTAMP_FACTOR} ELSE {column} END"
+    )
+}
+
 /// Decode a raw Messages timestamp to an instant.
 ///
 /// Interpret newer timestamps as nanoseconds since the Messages epoch and
@@ -39,15 +71,7 @@ pub const MESSAGES_EPOCH_UNIX_SECS: i64 = 978_307_200;
 /// assert_eq!(instant.timestamp(), 1652833782);
 /// ```
 pub fn to_utc(stamp: i64) -> Result<DateTime<Utc>, MessageError> {
-    // Interpret newer timestamps as nanoseconds since 2001-01-01 and older
-    // timestamps as seconds since the same epoch.
-    let seconds_since_2001 = if stamp >= 1_000_000_000_000 {
-        stamp / TIMESTAMP_FACTOR
-    } else {
-        stamp
-    };
-
-    DateTime::from_timestamp(seconds_since_2001 + MESSAGES_EPOCH_UNIX_SECS, 0)
+    DateTime::from_timestamp(to_epoch_seconds(stamp) + MESSAGES_EPOCH_UNIX_SECS, 0)
         .ok_or(MessageError::InvalidTimestamp(stamp))
 }
 

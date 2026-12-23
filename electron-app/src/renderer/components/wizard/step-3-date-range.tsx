@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useWizard } from "../../context/wizard-context";
+import { formatMessageDate, toDateInputValue } from "../../lib/dates";
 
 function isValidDate(dateString: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateString)) return false;
@@ -44,30 +45,13 @@ export function Step3DateRange() {
     return state.selectedContact.displayName || state.selectedContact.contact;
   };
 
-  const getSuggestedDateRange = () => {
-    if (!state.selectedContact) return null;
-    return {
-      first: state.selectedContact.firstMessageDate,
-      last: state.selectedContact.lastMessageDate,
-    };
-  };
-
-  const suggestedRange = getSuggestedDateRange();
-
-  const formatSuggestedDate = (dateStr: string) => {
-    const date = new Date(dateStr);
-    return date.toLocaleDateString("en-US", {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    });
-  };
+  const firstMessageDate = state.selectedContact?.firstMessageDate ?? "";
+  const firstDay = formatMessageDate(firstMessageDate);
+  const lastDay = formatMessageDate(state.selectedContact?.lastMessageDate ?? "");
 
   const handleUseFirstDate = () => {
-    if (suggestedRange?.first) {
-      const date = new Date(suggestedRange.first);
-      setStartDate(date.toISOString().slice(0, 10));
-    }
+    const date = toDateInputValue(firstMessageDate);
+    if (date) setStartDate(date);
   };
 
   return (
@@ -78,10 +62,9 @@ export function Step3DateRange() {
         <span className="font-medium text-slate-800">{getContactName()}</span>.
       </p>
 
-      {suggestedRange && suggestedRange.first && suggestedRange.last && (
+      {firstDay && lastDay && (
         <div className="mb-6 rounded-xl bg-sky-50 p-4 text-center text-sm text-sky-700">
-          Messages available from {formatSuggestedDate(suggestedRange.first)} to{" "}
-          {formatSuggestedDate(suggestedRange.last)}
+          Messages available from {firstDay} to {lastDay}
         </div>
       )}
 
@@ -102,12 +85,12 @@ export function Step3DateRange() {
             onChange={(e) => setStartDate(e.target.value)}
             className="w-full rounded-xl border border-slate-300 px-4 py-3 text-slate-700 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
           />
-          {suggestedRange?.first && (
+          {firstDay && (
             <button
               onClick={handleUseFirstDate}
               className="mt-2 text-sm text-sky-600 hover:text-sky-700 hover:underline"
             >
-              Use earliest date ({formatSuggestedDate(suggestedRange.first)})
+              Use earliest date ({firstDay})
             </button>
           )}
         </div>

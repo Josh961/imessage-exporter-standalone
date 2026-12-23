@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { useWizard } from "../../context/wizard-context";
 import { useLocalStorage } from "../../hooks/use-local-storage";
+import { formatDateInput, formatMessageDate } from "../../lib/dates";
 import { getExportSteps, getProgressDetail, getProgressText } from "../../lib/export-phase";
 import { rankFallbackCandidates, type FallbackCandidate } from "../../lib/fallback-matches";
 import type { Contact } from "../../types";
@@ -27,16 +28,6 @@ export function Step4Export() {
   const [debugMode] = useLocalStorage("debugMode", false);
   const [simulateNoChatMatch] = useLocalStorage("simulateNoChatMatch", false);
   const isDevelopment = import.meta.env.DEV;
-
-  const formatDate = (dateStr: string) => {
-    const date = new Date(dateStr);
-    date.setMinutes(date.getMinutes() + date.getTimezoneOffset());
-    return date.toLocaleDateString("en-US", {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    });
-  };
 
   const getContactName = (): string => {
     if (!state.selectedContact) return "";
@@ -85,19 +76,19 @@ export function Step4Export() {
   );
 
   const getDateRangeText = (): string => {
-    const start = formatDate(state.startDate);
+    const start = formatDateInput(state.startDate);
     if (state.endDate) {
-      return `${start} to ${formatDate(state.endDate)}`;
+      return `${start} to ${formatDateInput(state.endDate)}`;
     }
     return `${start} onwards`;
   };
 
   const getCandidateMeta = (candidate: Contact): string => {
     const pieces = [`${candidate.messageCount.toLocaleString()} messages`];
-    if (candidate.firstMessageDate && candidate.lastMessageDate) {
-      pieces.push(
-        `${formatDate(candidate.firstMessageDate)} to ${formatDate(candidate.lastMessageDate)}`,
-      );
+    const firstDay = formatMessageDate(candidate.firstMessageDate);
+    const lastDay = formatMessageDate(candidate.lastMessageDate);
+    if (firstDay && lastDay) {
+      pieces.push(`${firstDay} to ${lastDay}`);
     }
     if (candidate.type === "GROUP" && candidate.participants) {
       pieces.push(`${candidate.participants.split(",").length} people`);
@@ -431,9 +422,9 @@ export function Step4Export() {
           <span className="font-medium text-slate-800">{getDateRangeText()}</span>
         </div>
         <div className="flex justify-between">
-          <span className="text-slate-600">Messages:</span>
+          <span className="text-slate-600">Messages in conversation:</span>
           <span className="font-medium text-slate-800">
-            {state.selectedContact?.messageCount.toLocaleString()} available
+            {state.selectedContact?.messageCount.toLocaleString()}
           </span>
         </div>
       </div>

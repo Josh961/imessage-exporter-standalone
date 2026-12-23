@@ -8,6 +8,17 @@ const repoRoot = path.resolve(__dirname, '..');
 
 const requiredChecks = [
   {
+    file: 'exporter-cli/imessage-database/src/tables/messages/message.rs',
+    labels: [
+      ['date filter for second and nanosecond timestamps', 'epoch_seconds_sql("m.date")'],
+      ['exclusive end date', '{message_seconds} < {end}'],
+    ],
+  },
+  {
+    file: 'exporter-cli/imessage-database/src/util/query_context.rs',
+    labels: [['date filter for days without a midnight', 'start_of_day']],
+  },
+  {
     file: 'exporter-cli/imessage-exporter/src/app/options.rs',
     labels: [
       ['list contacts option name', 'OPTION_LIST_CONTACTS'],
@@ -26,6 +37,7 @@ const requiredChecks = [
       ['list contacts dispatch', 'self.options.list_contacts'],
       ['list contacts implementation', 'list_contacts_and_chats'],
       ['list contacts exact chat IDs field', 'chat_ids_field'],
+      ['list contacts date normalization', 'to_epoch_seconds(message_date)'],
       ['list contacts group participant handles field', 'list_participant_identifiers'],
       ['DM output protocol', 'CONTACT|'],
       ['group output protocol', 'GROUP|'],
@@ -58,6 +70,7 @@ const requiredChecks = [
       ['GROUP participant handles parser', 'participantHandles'],
       ['selected chat IDs export', '--chat-ids'],
       ['skip videos export', '--skip-videos'],
+      ['inclusive end date', 'dateRangeArgs(startDate, endDate)'],
       ['progress parser', 'PROGRESS_JSON:'],
       ['CLI no-chat sentinel mapping', 'No chatrooms were found with the supplied contacts.'],
       ['backup password env passthrough', 'IMESSAGE_EXPORTER_BACKUP_PASSWORD'],

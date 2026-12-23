@@ -3,7 +3,7 @@
 */
 use std::collections::BTreeSet;
 
-use chrono::TimeZone;
+use chrono::{Days, NaiveDate, NaiveTime, TimeDelta, TimeZone};
 
 use crate::{
     error::query_context::QueryContextError,
@@ -15,7 +15,7 @@ use crate::{
 pub struct QueryContext {
     /// Inclusive lower-bound timestamp for message dates.
     pub start: Option<i64>,
-    /// Inclusive upper-bound timestamp for message dates.
+    /// Exclusive upper-bound timestamp for message dates.
     pub end: Option<i64>,
     /// Handle row IDs included in the query.
     pub selected_handle_ids: Option<BTreeSet<i32>>,
@@ -48,7 +48,7 @@ impl QueryContext {
         Ok(())
     }
 
-    /// Set the inclusive upper-bound date from `YYYY-MM-DD`.
+    /// Set the exclusive upper-bound date from `YYYY-MM-DD`.
     ///
     /// Use midnight on that date in `zone` as the bound.
     ///
@@ -124,10 +124,31 @@ impl QueryContext {
             return None;
         }
 
-        let midnight = zone.with_ymd_and_hms(year, month, day, 0, 0, 0).single()?;
-        let stamp = midnight.timestamp_nanos_opt().unwrap_or(0);
+        let day_start = Self::start_of_day(NaiveDate::from_ymd_opt(year, month, day)?, zone)?;
 
-        Some(stamp - (MESSAGES_EPOCH_UNIX_SECS * TIMESTAMP_FACTOR))
+        // Saturate so a date outside the nanosecond range still sorts before
+        // or after every message.
+        Some((day_start - MESSAGES_EPOCH_UNIX_SECS).saturating_mul(TIMESTAMP_FACTOR))
+    }
+
+    /// Find the Unix timestamp of the first instant of `date` in `zone`.
+    ///
+    /// Clocks that change at midnight can repeat or skip it. Use the first
+    /// occurrence of a repeated midnight, and the end of the gap when midnight
+    /// is skipped.
+    fn start_of_day<Tz: TimeZone>(date: NaiveDate, zone: &Tz) -> Option<i64> {
+        const STEP: TimeDelta = TimeDelta::minutes(15);
+
+        let mut local = date.and_time(NaiveTime::MIN);
+        // A zone that crosses the date line can skip the whole day
+        let limit = local.checked_add_days(Days::new(2))?;
+        while local < limit {
+            if let Some(instant) = zone.from_local_datetime(&local).earliest() {
+                return Some(instant.timestamp());
+            }
+            local = local.checked_add_signed(STEP)?;
+        }
+        None
     }
 
     /// `true` when any filter is set.
@@ -255,9 +276,14 @@ mod id_tests {
 
 #[cfg(test)]
 mod sanitize_tests {
-    use chrono::Utc;
+    use chrono::{
+        FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc,
+    };
 
-    use crate::util::query_context::QueryContext;
+    use crate::util::{
+        dates::{MESSAGES_EPOCH_UNIX_SECS, TIMESTAMP_FACTOR},
+        query_context::QueryContext,
+    };
 
     #[test]
     fn can_reject_bad_short() {
@@ -281,6 +307,128 @@ mod sanitize_tests {
     fn can_reject_bad_day() {
         let res = QueryContext::sanitize_date("2020-01-32", &Utc);
         assert!(res.is_none());
+    }
+
+    #[test]
+    fn can_reject_day_missing_from_month() {
+        let res = QueryContext::sanitize_date("2021-02-29", &Utc);
+        assert!(res.is_none());
+    }
+
+    #[test]
+    fn dates_outside_nanosecond_range_saturate() {
+        assert_eq!(
+            QueryContext::sanitize_date("9999-12-31", &Utc),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            QueryContext::sanitize_date("0001-01-01", &Utc),
+            Some(i64::MIN)
+        );
+    }
+
+    /// A zone at UTC-3 that moves to UTC-2 at midnight on 2018-11-04, as Sao
+    /// Paulo did, and back at midnight on 2019-02-17.
+    #[derive(Clone, Copy, Debug)]
+    struct MidnightShift;
+
+    fn hours_west(hours: i32) -> FixedOffset {
+        FixedOffset::west_opt(hours * 3600).unwrap()
+    }
+
+    impl TimeZone for MidnightShift {
+        type Offset = FixedOffset;
+
+        fn from_offset(_: &FixedOffset) -> Self {
+            Self
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &NaiveDateTime,
+        ) -> MappedLocalTime<FixedOffset> {
+            let candidates: Vec<FixedOffset> = [hours_west(2), hours_west(3)]
+                .into_iter()
+                .filter(|offset| self.offset_from_utc_datetime(&(*local - *offset)) == *offset)
+                .collect();
+            match candidates[..] {
+                [] => MappedLocalTime::None,
+                [only] => MappedLocalTime::Single(only),
+                [first, second, ..] => MappedLocalTime::Ambiguous(first, second),
+            }
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+            let at = |year, month, day, hour| {
+                NaiveDate::from_ymd_opt(year, month, day)
+                    .unwrap()
+                    .and_hms_opt(hour, 0, 0)
+                    .unwrap()
+            };
+            if *utc >= at(2018, 11, 4, 3) && *utc < at(2019, 2, 17, 2) {
+                hours_west(2)
+            } else {
+                hours_west(3)
+            }
+        }
+
+        fn offset_from_local_date(&self, local: &NaiveDate) -> MappedLocalTime<FixedOffset> {
+            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
+        }
+    }
+
+    #[test]
+    fn day_without_midnight_starts_after_the_gap() {
+        // 00:00 to 01:00 does not exist, so the day starts at 03:00 UTC.
+        let expected = Utc.with_ymd_and_hms(2018, 11, 4, 3, 0, 0).unwrap();
+        assert_eq!(
+            QueryContext::sanitize_date("2018-11-04", &MidnightShift),
+            Some((expected.timestamp() - MESSAGES_EPOCH_UNIX_SECS) * TIMESTAMP_FACTOR)
+        );
+    }
+
+    #[test]
+    fn repeated_midnight_uses_first_occurrence() {
+        /// A zone where every local time occurs twice, one hour apart.
+        #[derive(Clone, Copy, Debug)]
+        struct Repeated;
+
+        impl TimeZone for Repeated {
+            type Offset = FixedOffset;
+
+            fn from_offset(_: &FixedOffset) -> Self {
+                Self
+            }
+
+            fn offset_from_local_datetime(
+                &self,
+                _: &NaiveDateTime,
+            ) -> MappedLocalTime<FixedOffset> {
+                MappedLocalTime::Ambiguous(hours_west(4), hours_west(5))
+            }
+
+            fn offset_from_utc_datetime(&self, _: &NaiveDateTime) -> FixedOffset {
+                hours_west(4)
+            }
+
+            fn offset_from_local_date(&self, _: &NaiveDate) -> MappedLocalTime<FixedOffset> {
+                MappedLocalTime::Ambiguous(hours_west(4), hours_west(5))
+            }
+
+            fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+                hours_west(4)
+            }
+        }
+
+        let expected = Utc.with_ymd_and_hms(2020, 11, 1, 4, 0, 0).unwrap();
+        assert_eq!(
+            QueryContext::sanitize_date("2020-11-01", &Repeated),
+            Some((expected.timestamp() - MESSAGES_EPOCH_UNIX_SECS) * TIMESTAMP_FACTOR)
+        );
     }
 
     #[test]

@@ -48,6 +48,8 @@ The Electron app depends on these fork-only CLI behaviors:
 - GUI exports pass list-contact `chat_ids` back to the CLI via `--chat-ids`, so selected rows export by exact `chat.ROWID` instead of re-matching names or phone numbers
 - export progress emits stdout lines prefixed with `PROGRESS_JSON: `
 - `--skip-videos` leaves video attachments out of the export; the app always passes it because the My Forever Books importer cannot use videos and they dominate upload size
+- `--start-date` and `--end-date` work on every database: Macs before High Sierra and iPhones before iOS 11 store message dates in seconds, newer ones in nanoseconds. Upstream only compares nanoseconds, which drops every message from an old database
+- `--end-date` is exclusive (messages sent before that day), so the app passes the day after the one the customer picked
 - no-match filtered exports emit `No chatrooms were found with the supplied contacts.`
 
 Run the contract check any time CLI code changes:

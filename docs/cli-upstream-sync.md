@@ -50,6 +50,7 @@ The Electron app depends on these fork-only CLI behaviors:
 - `--skip-videos` leaves video attachments out of the export; the app always passes it because the My Forever Books importer cannot use videos and they dominate upload size
 - `--start-date` and `--end-date` work on every database: Macs before High Sierra and iPhones before iOS 11 store message dates in seconds, newer ones in nanoseconds. Upstream only compares nanoseconds, which drops every message from an old database
 - `--end-date` is exclusive (messages sent before that day), so the app passes the day after the one the customer picked
+- when an `Archive` folder of `.ichat` transcripts sits beside `chat.db`, messages missing from the database are read from it. They are merged into a temporary copy of the database, so listing and export work as usual and the customer's files are never changed. Conversations found only in transcripts get chat IDs derived from the conversation, because the app lists and exports in separate runs
 - no-match filtered exports emit `No chatrooms were found with the supplied contacts.`
 
 Run the contract check any time CLI code changes:

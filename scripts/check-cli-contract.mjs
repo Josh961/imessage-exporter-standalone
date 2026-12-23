@@ -45,6 +45,21 @@ const requiredChecks = [
     ],
   },
   {
+    file: 'exporter-cli/imessage-exporter/src/app/data_source.rs',
+    labels: [['saved transcripts merge', 'merge_transcripts(&db_path']],
+  },
+  {
+    file: 'exporter-cli/imessage-exporter/src/app/archive/mod.rs',
+    labels: [
+      ['saved transcripts location', 'ARCHIVE_DIR: &str = "Archive"'],
+      ['chat IDs that stay the same between listing and export', 'fn new_row_id'],
+    ],
+  },
+  {
+    file: 'exporter-cli/imessage-exporter/src/app/archive/transcript.rs',
+    labels: [['saved transcripts parser', 'fn from_plist']],
+  },
+  {
     file: 'exporter-cli/imessage-exporter/src/app/progress.rs',
     labels: [
       ['progress event type', 'ProgressEvent'],

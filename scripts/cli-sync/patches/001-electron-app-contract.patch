@@ -611,6 +611,1746 @@ index de93a74..b152e77 100644
  crabapple = { version = "=0.4.8" }
 +serde = { version = "1.0", features = ["derive"] }
 +serde_json = "1.0"
+diff --git a/imessage-exporter/src/app/archive/mod.rs b/imessage-exporter/src/app/archive/mod.rs
+new file mode 100644
+index 0000000..c1d1e4b
+--- /dev/null
++++ b/imessage-exporter/src/app/archive/mod.rs
+@@ -0,0 +1,740 @@
++/*!
++ Adds messages that survive only in saved transcripts to what the exporter reads.
++
++ A Mac set to keep history writes every conversation to `Archive/<day>/<name>.ichat` beside
++ `chat.db`. The database can lose messages, for example when Messages is set up again, while the
++ transcripts stay. When they hold messages the database does not, merge both into a temporary copy
++ of the database, so the conversation list, date filter and export work on it unchanged. The
++ original files are only ever read.
++*/
++
++mod transcript;
++
++use std::{
++    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
++    env::temp_dir,
++    fs::{OpenOptions, read_dir, remove_file},
++    path::{Path, PathBuf},
++    process,
++    sync::atomic::{AtomicUsize, Ordering},
++    thread,
++    time::{Duration, SystemTime, UNIX_EPOCH},
++};
++
++use imessage_database::{
++    rusqlite::{Connection, ToSql, params_from_iter},
++    tables::table::get_connection,
++    util::dates::{TIMESTAMP_FACTOR, to_epoch_seconds},
++};
++
++use crate::app::{data_source::TempDatabase, error::RuntimeError};
++use transcript::{SavedMessage, Transcript};
++
++const ARCHIVE_DIR: &str = "Archive";
++const ATTACHMENTS_DIR: &str = "Attachments";
++const TRANSCRIPT_EXTENSION: &str = "ichat";
++const TEMP_PREFIX: &str = "imessage-exporter-archive-";
++/// Age at which a temporary database must have been left by an export that was stopped.
++const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
++/// Transcripts sit in a folder per day. Allow for a little more nesting than that.
++const MAX_DEPTH: usize = 4;
++const MAX_THREADS: usize = 8;
++
++/// `chat.style` of a one-on-one conversation.
++const STYLE_DIRECT: i64 = 45;
++/// `chat.style` of a group conversation.
++const STYLE_GROUP: i64 = 43;
++/// Row IDs from here on belong to conversations found only in transcripts.
++const FIRST_ADDED_CHAT: i64 = 1_000_000_000;
++
++/// Build a temporary database that also holds the messages found only in saved transcripts.
++///
++/// Return `None` when there is nothing to add. A failure leaves the export exactly as it would be
++/// without transcripts, so it is reported and also returns `None`.
++pub(super) fn merge_transcripts(
++    db_path: &Path,
++    attachment_root: Option<&str>,
++) -> Option<TempDatabase> {
++    let root = db_path
++        .parent()
++        .into_iter()
++        .chain(attachment_root.map(Path::new))
++        .find(|root| root.join(ARCHIVE_DIR).is_dir())?;
++
++    match try_merge(db_path, root) {
++        Ok(merged) => merged,
++        Err(why) => {
++            eprintln!(
++                "warning: unable to add saved transcripts: {why}\nContinuing with the messages database alone..."
++            );
++            None
++        }
++    }
++}
++
++fn try_merge(db_path: &Path, root: &Path) -> Result<Option<TempDatabase>, RuntimeError> {
++    let paths = transcript_paths(&root.join(ARCHIVE_DIR));
++    if paths.is_empty() {
++        return Ok(None);
++    }
++    // Leave a database that cannot be opened to the caller, which reports it.
++    let Ok(source) = get_connection(db_path) else {
++        return Ok(None);
++    };
++
++    let (transcripts, unreadable) = read_transcripts(&paths);
++    if unreadable > 0 {
++        eprintln!("warning: skipped {unreadable} saved transcripts that could not be read");
++    }
++    let conversations = new_conversations(transcripts, &message_guids(&source)?);
++    if conversations.is_empty() {
++        return Ok(None);
++    }
++
++    remove_stale_databases();
++    let temp = create_temp_database()?;
++    // Unlike copying the file, this includes changes still in the write-ahead log.
++    source.execute("VACUUM INTO ?1", [temp.path().to_string_lossy()])?;
++    drop(source);
++
++    let added = add_conversations(temp.path(), &root.join(ATTACHMENTS_DIR), &conversations)?;
++    eprintln!("Added {added} messages from saved transcripts");
++    Ok(Some(temp))
++}
++
++// MARK: Reading
++/// List transcripts in a stable order.
++fn transcript_paths(archive: &Path) -> Vec<PathBuf> {
++    let mut paths = Vec::new();
++    let mut pending = vec![(archive.to_path_buf(), 0)];
++    while let Some((dir, depth)) = pending.pop() {
++        for entry in read_dir(dir).into_iter().flatten().flatten() {
++            // Skip hidden files, including the `._` companions macOS writes to other file systems.
++            if entry.file_name().to_string_lossy().starts_with('.') {
++                continue;
++            }
++            let path = entry.path();
++            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
++                if depth < MAX_DEPTH {
++                    pending.push((path, depth + 1));
++                }
++            } else if path
++                .extension()
++                .is_some_and(|ext| ext.eq_ignore_ascii_case(TRANSCRIPT_EXTENSION))
++            {
++                paths.push(path);
++            }
++        }
++    }
++    paths.sort_unstable();
++    paths
++}
++
++/// Parse transcripts in parallel. Return them in the order given, and how many were unreadable.
++fn read_transcripts(paths: &[PathBuf]) -> (Vec<Transcript>, usize) {
++    let threads = thread::available_parallelism().map_or(1, |count| count.get().min(MAX_THREADS));
++    let next = AtomicUsize::new(0);
++    let worker = || {
++        let mut read = Vec::new();
++        loop {
++            let index = next.fetch_add(1, Ordering::Relaxed);
++            let Some(path) = paths.get(index) else {
++                return read;
++            };
++            read.push((index, Transcript::from_file(path)));
++        }
++    };
++
++    let mut read: Vec<(usize, Result<Transcript, String>)> = thread::scope(|scope| {
++        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(worker)).collect();
++        workers
++            .into_iter()
++            .flat_map(|worker| worker.join().unwrap_or_default())
++            .collect()
++    });
++    read.sort_unstable_by_key(|(index, _)| *index);
++
++    let transcripts: Vec<Transcript> = read.into_iter().filter_map(|(_, t)| t.ok()).collect();
++    let unreadable = paths.len() - transcripts.len();
++    (transcripts, unreadable)
++}
++
++fn message_guids(db: &Connection) -> Result<HashSet<String>, RuntimeError> {
++    let mut statement = db.prepare("SELECT guid FROM message")?;
++    let guids = statement.query_map([], |row| row.get(0))?;
++    Ok(guids.collect::<Result<_, _>>()?)
++}
++
++// MARK: Conversations
++/// Identifies a conversation across transcripts and the database.
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
++enum ConversationKey {
++    /// Normalized address of the other person.
++    Direct(String),
++    /// Lowercase chat identifier.
++    Group(String),
++}
++
++/// A conversation with messages the database does not have.
++struct Conversation {
++    /// Identifier as written in the transcript.
++    identifier: String,
++    service: String,
++    others: Vec<String>,
++    messages: Vec<(String, SavedMessage)>,
++}
++
++/// Group transcripts into conversations, keeping only messages missing from the database.
++///
++/// Messages saves a conversation again each time it is closed, so transcripts repeat messages.
++fn new_conversations(
++    transcripts: Vec<Transcript>,
++    known: &HashSet<String>,
++) -> BTreeMap<ConversationKey, Conversation> {
++    let mut conversations: BTreeMap<ConversationKey, Conversation> = BTreeMap::new();
++    let mut seen = HashSet::new();
++
++    for transcript in transcripts {
++        let (key, identifier) = match (&transcript.room, transcript.others.as_slice()) {
++            (Some(room), _) => (ConversationKey::Group(room.to_lowercase()), room.clone()),
++            (None, []) => continue,
++            (None, [other]) => (
++                ConversationKey::Direct(normalize_address(other)),
++                other.clone(),
++            ),
++            (None, others) => {
++                // No identifier was saved, so use the members to tell groups apart.
++                let mut members: Vec<_> = others.iter().map(|id| normalize_address(id)).collect();
++                members.sort_unstable();
++                let identifier = format!("chat{}", stable_hash(&members.join(",")));
++                (ConversationKey::Group(identifier.clone()), identifier)
++            }
++        };
++
++        let conversation = conversations.entry(key).or_insert_with(|| Conversation {
++            identifier,
++            service: transcript.service,
++            others: Vec::new(),
++            messages: Vec::new(),
++        });
++        for other in transcript.others {
++            let address = normalize_address(&other);
++            if !conversation
++                .others
++                .iter()
++                .any(|known| normalize_address(known) == address)
++            {
++                conversation.others.push(other);
++            }
++        }
++        for message in transcript.messages {
++            let guid = message.guid.clone().unwrap_or_else(|| {
++                let content = format!(
++                    "{}\n{}\n{:?}\n{}",
++                    conversation.identifier, message.seconds, message.sender, message.text
++                );
++                format!("transcript-{:016x}", stable_hash(&content))
++            });
++            if !known.contains(&guid) && seen.insert(guid.clone()) {
++                conversation.messages.push((guid, message));
++            }
++        }
++    }
++
++    conversations.retain(|_, conversation| !conversation.messages.is_empty());
++    conversations
++}
++
++/// Reduce the ways a phone number or email address can be written to one.
++fn normalize_address(address: &str) -> String {
++    if address.contains('@') {
++        return address.trim().to_lowercase();
++    }
++    let compact: String = address
++        .chars()
++        .filter(|c| !matches!(c, ' ' | '\u{a0}' | '(' | ')' | '-' | '.'))
++        .collect();
++    let all_digits = compact.chars().all(|c| c.is_ascii_digit());
++    match compact.len() {
++        10 if all_digits => format!("+1{compact}"),
++        11 if all_digits && compact.starts_with('1') => format!("+{compact}"),
++        _ => compact.to_lowercase(),
++    }
++}
++
++/// FNV-1a. The standard library's hasher may change between versions.
++fn stable_hash(text: &str) -> u64 {
++    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
++        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
++    })
++}
++
++// MARK: Temporary database
++/// Reserve a file only the current user can read.
++fn create_temp_database() -> Result<TempDatabase, RuntimeError> {
++    static COUNTER: AtomicUsize = AtomicUsize::new(0);
++    let nanos = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map_or(0, |elapsed| elapsed.as_nanos());
++    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
++    let path = temp_dir().join(format!("{TEMP_PREFIX}{}-{nanos}-{count}.db", process::id()));
++
++    let mut options = OpenOptions::new();
++    options.write(true).create_new(true);
++    #[cfg(unix)]
++    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
++    options.open(&path)?;
++    Ok(TempDatabase::new(path))
++}
++
++/// Remove databases left behind by exports that were stopped before they could clean up.
++fn remove_stale_databases() {
++    for entry in read_dir(temp_dir()).into_iter().flatten().flatten() {
++        let is_stale = entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX)
++            && entry
++                .metadata()
++                .and_then(|metadata| metadata.modified())
++                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > STALE_AFTER));
++        if is_stale {
++            let _ = remove_file(entry.path());
++        }
++    }
++}
++
++// MARK: Writing
++/// Inserts rows, leaving out columns this version of the database does not have.
++struct Inserter {
++    sql: String,
++    kept: Vec<usize>,
++}
++
++impl Inserter {
++    fn new(db: &Connection, table: &str, columns: &[&str]) -> Result<Self, RuntimeError> {
++        let mut statement = db.prepare("SELECT lower(name) FROM pragma_table_info(?1)")?;
++        let existing: HashSet<String> = statement
++            .query_map([table], |row| row.get(0))?
++            .collect::<Result<_, _>>()?;
++        let kept: Vec<usize> = (0..columns.len())
++            .filter(|index| existing.contains(&columns[*index].to_lowercase()))
++            .collect();
++        let names: Vec<&str> = kept.iter().map(|index| columns[*index]).collect();
++        Ok(Self {
++            sql: format!(
++                "INSERT INTO {table} ({}) VALUES ({})",
++                names.join(", "),
++                vec!["?"; names.len()].join(", ")
++            ),
++            kept,
++        })
++    }
++
++    /// Insert one row, given a value for every column passed to [`Inserter::new`].
++    fn insert(&self, db: &Connection, values: &[&dyn ToSql]) -> Result<i64, RuntimeError> {
++        let values = self.kept.iter().map(|index| values[*index]);
++        db.prepare_cached(&self.sql)?
++            .execute(params_from_iter(values))?;
++        Ok(db.last_insert_rowid())
++    }
++}
++
++/// Write the conversations and return the number of messages added.
++fn add_conversations(
++    path: &Path,
++    attachments_dir: &Path,
++    conversations: &BTreeMap<ConversationKey, Conversation>,
++) -> Result<usize, RuntimeError> {
++    let mut connection = Connection::open(path)?;
++    // The file is discarded on any failure, so it does not need crash protection.
++    connection.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")?;
++    let db = connection.transaction()?;
++    // Some triggers call functions that exist only inside Messages.
++    drop_triggers(&db)?;
++
++    let latest: i64 = db.query_row("SELECT coalesce(max(date), 0) FROM message", [], |r| {
++        r.get(0)
++    })?;
++    let uses_seconds = latest > 0 && to_epoch_seconds(latest) == latest;
++
++    let mut handles = Handles::load(&db)?;
++    let mut chats = Chats::load(&db)?;
++    let mut files = Files::load(&db, attachments_dir)?;
++
++    let mut messages = Vec::new();
++    for (key, conversation) in conversations {
++        let chat = chats.find_or_add(&db, key, conversation, &mut handles)?;
++        for (guid, message) in &conversation.messages {
++            messages.push((chat, &conversation.service, guid, message));
++        }
++    }
++    // The export sorts by date alone, so row order decides between messages sent together.
++    messages.sort_by(|a, b| a.3.seconds.total_cmp(&b.3.seconds));
++
++    let message_rows = Inserter::new(
++        &db,
++        "message",
++        &[
++            "guid",
++            "text",
++            "handle_id",
++            "service",
++            "date",
++            "is_from_me",
++            "is_finished",
++            "is_sent",
++            "is_delivered",
++            "is_read",
++            "cache_has_attachments",
++        ],
++    )?;
++    let chat_joins = Inserter::new(
++        &db,
++        "chat_message_join",
++        &["chat_id", "message_id", "message_date"],
++    )?;
++    let added = messages.len();
++    for (chat, service, guid, message) in messages {
++        let handle = match &message.sender {
++            Some(sender) => handles.find_or_add(&db, sender, service)?,
++            None => 0,
++        };
++        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
++        let date = if uses_seconds {
++            message.seconds as i64
++        } else {
++            (message.seconds * TIMESTAMP_FACTOR as f64) as i64
++        };
++        let from_me = message.sender.is_none();
++        let row = message_rows.insert(
++            &db,
++            &[
++                guid,
++                &message.text,
++                &handle,
++                service,
++                &date,
++                &from_me,
++                &true,
++                &from_me,
++                &true,
++                &true,
++                &!message.files.is_empty(),
++            ],
++        )?;
++        chat_joins.insert(&db, &[&chat, &row, &date])?;
++        for file in &message.files {
++            let attachment = files.find_or_add(&db, file, date, from_me)?;
++            db.prepare_cached(
++                "INSERT OR IGNORE INTO message_attachment_join (message_id, attachment_id) VALUES (?1, ?2)",
++            )?
++            .execute([row, attachment])?;
++        }
++    }
++    db.commit()?;
++    Ok(added)
++}
++
++fn drop_triggers(db: &Connection) -> Result<(), RuntimeError> {
++    let mut statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")?;
++    let names: Vec<String> = statement
++        .query_map([], |row| row.get(0))?
++        .collect::<Result<_, _>>()?;
++    for name in names {
++        db.execute_batch(&format!("DROP TRIGGER \"{}\"", name.replace('"', "\"\"")))?;
++    }
++    Ok(())
++}
++
++/// Row IDs of `handle`, by normalized address and service.
++struct Handles {
++    rows: HashMap<String, Vec<(String, i64)>>,
++    inserter: Inserter,
++}
++
++impl Handles {
++    fn load(db: &Connection) -> Result<Self, RuntimeError> {
++        let mut rows: HashMap<String, Vec<(String, i64)>> = HashMap::new();
++        let mut statement = db.prepare("SELECT id, service, ROWID FROM handle ORDER BY ROWID")?;
++        let mut found = statement.query([])?;
++        while let Some(row) = found.next()? {
++            let id: String = row.get(0)?;
++            rows.entry(normalize_address(&id))
++                .or_default()
++                .push((row.get(1)?, row.get(2)?));
++        }
++        Ok(Self {
++            rows,
++            inserter: Inserter::new(db, "handle", &["id", "service"])?,
++        })
++    }
++
++    /// Prefer the person's handle on the same service, then any handle they have.
++    fn find_or_add(
++        &mut self,
++        db: &Connection,
++        id: &str,
++        service: &str,
++    ) -> Result<i64, RuntimeError> {
++        let known = self.rows.entry(normalize_address(id)).or_default();
++        if let Some((_, row)) = known
++            .iter()
++            .find(|(name, _)| name == service)
++            .or_else(|| known.first())
++        {
++            return Ok(*row);
++        }
++        let row = self.inserter.insert(db, &[&id, &service])?;
++        known.push((service.to_string(), row));
++        Ok(row)
++    }
++}
++
++/// Row IDs of `chat`, by conversation and service.
++struct Chats {
++    rows: HashMap<ConversationKey, Vec<(Option<String>, i64)>>,
++    used: HashSet<i64>,
++    inserter: Inserter,
++}
++
++impl Chats {
++    fn load(db: &Connection) -> Result<Self, RuntimeError> {
++        let mut rows: HashMap<ConversationKey, Vec<(Option<String>, i64)>> = HashMap::new();
++        let mut used = HashSet::new();
++        let mut statement = db.prepare(
++            "SELECT ROWID, guid, chat_identifier, service_name FROM chat ORDER BY ROWID",
++        )?;
++        let mut found = statement.query([])?;
++        while let Some(row) = found.next()? {
++            let rowid: i64 = row.get(0)?;
++            used.insert(rowid);
++            // A GUID reads `iMessage;-;+15555550100`, with `+` in the middle for a group.
++            let guid: String = row.get(1)?;
++            let mut parts = guid.splitn(3, ';').skip(1);
++            let is_group = parts.next() == Some("+");
++            let identifier: Option<String> = row.get(2)?;
++            let Some(identifier) = identifier.as_deref().or_else(|| parts.next()) else {
++                continue;
++            };
++            let key = if is_group {
++                ConversationKey::Group(identifier.to_lowercase())
++            } else {
++                ConversationKey::Direct(normalize_address(identifier))
++            };
++            rows.entry(key).or_default().push((row.get(3)?, rowid));
++        }
++        Ok(Self {
++            rows,
++            used,
++            inserter: Inserter::new(
++                db,
++                "chat",
++                &["ROWID", "guid", "style", "chat_identifier", "service_name"],
++            )?,
++        })
++    }
++
++    fn find_or_add(
++        &mut self,
++        db: &Connection,
++        key: &ConversationKey,
++        conversation: &Conversation,
++        handles: &mut Handles,
++    ) -> Result<i64, RuntimeError> {
++        let Conversation {
++            identifier,
++            service,
++            ..
++        } = conversation;
++        if let Some(known) = self.rows.get(key)
++            && let Some((_, row)) = known
++                .iter()
++                .find(|(name, _)| name.as_ref() == Some(service))
++                .or_else(|| known.first())
++        {
++            return Ok(*row);
++        }
++
++        let (separator, style) = match key {
++            ConversationKey::Direct(_) => ('-', STYLE_DIRECT),
++            ConversationKey::Group(_) => ('+', STYLE_GROUP),
++        };
++        let guid = format!("{service};{separator};{identifier}");
++        let row = self.new_row_id(&guid);
++        self.inserter
++            .insert(db, &[&row, &guid, &style, identifier, service])?;
++        for other in &conversation.others {
++            let handle = handles.find_or_add(db, other, service)?;
++            db.prepare_cached(
++                "INSERT OR IGNORE INTO chat_handle_join (chat_id, handle_id) VALUES (?1, ?2)",
++            )?
++            .execute([row, handle])?;
++        }
++        Ok(row)
++    }
++
++    /// Derive a row ID from the conversation itself.
++    ///
++    /// The app lists conversations in one run and exports the chosen IDs in another. Messages can
++    /// add rows in between, so counting up from the last ID could name a different conversation.
++    fn new_row_id(&mut self, guid: &str) -> i64 {
++        let offset = stable_hash(guid) % 1_000_000_000;
++        let mut row = FIRST_ADDED_CHAT + i64::try_from(offset).unwrap_or_default();
++        while !self.used.insert(row) {
++            row += 1;
++        }
++        row
++    }
++}
++
++/// Row IDs of `attachment` by GUID, and the files on disk.
++struct Files<'a> {
++    rows: HashMap<String, i64>,
++    dir: &'a Path,
++    /// Folders by attachment GUID, listed when first needed.
++    folders: Option<HashMap<String, PathBuf>>,
++    inserter: Inserter,
++}
++
++impl<'a> Files<'a> {
++    fn load(db: &Connection, dir: &'a Path) -> Result<Self, RuntimeError> {
++        let mut statement = db.prepare("SELECT guid, ROWID FROM attachment")?;
++        let rows = statement
++            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
++            .collect::<Result<_, _>>()?;
++        Ok(Self {
++            rows,
++            dir,
++            folders: None,
++            inserter: Inserter::new(
++                db,
++                "attachment",
++                &[
++                    "guid",
++                    "original_guid",
++                    "created_date",
++                    "filename",
++                    "mime_type",
++                    "transfer_name",
++                    "total_bytes",
++                    "is_outgoing",
++                ],
++            )?,
++        })
++    }
++
++    fn find_or_add(
++        &mut self,
++        db: &Connection,
++        file: &transcript::SavedFile,
++        date: i64,
++        from_me: bool,
++    ) -> Result<i64, RuntimeError> {
++        let entry = match self.rows.entry(file.guid.clone()) {
++            Entry::Occupied(known) => return Ok(*known.get()),
++            Entry::Vacant(entry) => entry,
++        };
++        let folders = self
++            .folders
++            .get_or_insert_with(|| attachment_folders(self.dir));
++        // Without a path the export names the file and notes that it is missing.
++        let path = folders
++            .get(&file.guid)
++            .and_then(|folder| file_in_folder(folder, file.name.as_deref()));
++        let size = path
++            .as_ref()
++            .and_then(|path| path.metadata().ok())
++            .map_or(0, |metadata| i64::try_from(metadata.len()).unwrap_or(0));
++        let name = file.name.clone().or_else(|| {
++            let name = path.as_ref()?.file_name()?;
++            Some(name.to_string_lossy().into_owned())
++        });
++        let row = self.inserter.insert(
++            db,
++            &[
++                &file.guid,
++                &file.guid,
++                &date,
++                &path.as_ref().map(|path| path.to_string_lossy()),
++                &name.as_deref().and_then(mime_type),
++                &name,
++                &size,
++                &from_me,
++            ],
++        )?;
++        Ok(*entry.insert(row))
++    }
++}
++
++/// Map each attachment GUID to its folder, `Attachments/<2 hex digits>/<2 digits>/<guid>`.
++fn attachment_folders(dir: &Path) -> HashMap<String, PathBuf> {
++    let subfolders = |dir: &Path| {
++        read_dir(dir)
++            .into_iter()
++            .flatten()
++            .flatten()
++            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
++    };
++    let mut folders = HashMap::new();
++    for first in subfolders(dir) {
++        for second in subfolders(&first.path()) {
++            for folder in subfolders(&second.path()) {
++                folders.insert(
++                    folder.file_name().to_string_lossy().into_owned(),
++                    folder.path(),
++                );
++            }
++        }
++    }
++    folders
++}
++
++/// Find a file by name, or the only file in the folder if it was renamed.
++fn file_in_folder(folder: &Path, name: Option<&str>) -> Option<PathBuf> {
++    let mut files: Vec<_> = read_dir(folder)
++        .ok()?
++        .flatten()
++        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
++        .collect();
++    if let Some(named) = files
++        .iter()
++        .find(|entry| Some(entry.file_name().to_string_lossy().as_ref()) == name)
++    {
++        return Some(named.path());
++    }
++    match files.len() {
++        1 => files.pop().map(|entry| entry.path()),
++        _ => None,
++    }
++}
++
++/// Guess the MIME type the database would have recorded.
++fn mime_type(name: &str) -> Option<&'static str> {
++    let extension = Path::new(name).extension()?.to_str()?.to_lowercase();
++    Some(match extension.as_str() {
++        "jpg" | "jpeg" => "image/jpeg",
++        "png" => "image/png",
++        "gif" => "image/gif",
++        "heic" => "image/heic",
++        "heif" => "image/heif",
++        "heics" => "image/heics",
++        "tif" | "tiff" => "image/tiff",
++        "webp" => "image/webp",
++        "bmp" => "image/bmp",
++        "mov" => "video/quicktime",
++        "mp4" => "video/mp4",
++        "m4v" => "video/x-m4v",
++        "3gp" => "video/3gpp",
++        "avi" => "video/x-msvideo",
++        "m4a" => "audio/x-m4a",
++        "mp3" => "audio/mpeg",
++        "caf" => "audio/x-caf",
++        "amr" => "audio/amr",
++        "wav" => "audio/wav",
++        "pdf" => "application/pdf",
++        "vcf" => "text/vcard",
++        "txt" => "text/plain",
++        _ => return None,
++    })
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/imessage-exporter/src/app/archive/tests.rs b/imessage-exporter/src/app/archive/tests.rs
+new file mode 100644
+index 0000000..0f7809d
+--- /dev/null
++++ b/imessage-exporter/src/app/archive/tests.rs
+@@ -0,0 +1,401 @@
++use std::{
++    fs::{create_dir_all, read, write},
++    path::{Path, PathBuf},
++};
++
++use imessage_database::{
++    plist::Value,
++    rusqlite::Connection,
++    util::{dates::TIMESTAMP_FACTOR, platform::Platform},
++};
++
++use super::{
++    FIRST_ADDED_CHAT, merge_transcripts, mime_type, normalize_address,
++    transcript::fixture::{Message, message, placeholders, transcript, write as save},
++};
++use crate::app::{
++    data_source::DataSource, export_type::ExportType, options::Options, test_dir::unique_test_dir,
++};
++
++const KIM: &str = "+15555550100";
++const SAM: &str = "sam@example.com";
++
++/// The tables as macOS Sierra wrote them, with one conversation. Dates are in seconds.
++const OLD_DATABASE: &str = "
++    CREATE TABLE message (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE NOT NULL, text TEXT, handle_id INTEGER DEFAULT 0, service TEXT, date INTEGER, is_from_me INTEGER DEFAULT 0, cache_has_attachments INTEGER DEFAULT 0);
++    CREATE TABLE chat (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE NOT NULL, style INTEGER, chat_identifier TEXT, service_name TEXT, display_name TEXT);
++    CREATE TABLE handle (ROWID INTEGER PRIMARY KEY AUTOINCREMENT UNIQUE, id TEXT NOT NULL, service TEXT NOT NULL, UNIQUE (id, service));
++    CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE NOT NULL, filename TEXT, mime_type TEXT, transfer_name TEXT, total_bytes INTEGER DEFAULT 0);
++    CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER, UNIQUE(chat_id, handle_id));
++    CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, PRIMARY KEY (chat_id, message_id));
++    CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER, UNIQUE(message_id, attachment_id));
++    CREATE TRIGGER needs_messages AFTER INSERT ON message BEGIN SELECT only_in_messages(new.ROWID); END;
++    INSERT INTO handle (id, service) VALUES ('+15555550100', 'SMS'), ('+15555550100', 'iMessage');
++    INSERT INTO chat (guid, style, chat_identifier, service_name) VALUES ('SMS;-;+15555550100', 45, '+15555550100', 'SMS'), ('iMessage;-;+15555550100', 45, '+15555550100', 'iMessage');
++    INSERT INTO chat_handle_join VALUES (1, 1), (2, 2);
++";
++
++/// A Messages folder holding the old database and the given transcripts.
++struct Folder(PathBuf);
++
++impl Folder {
++    fn new(transcripts: &[Value]) -> Self {
++        let folder = Self(unique_test_dir("archive"));
++        let db = Connection::open(folder.db()).unwrap();
++        db.execute_batch(OLD_DATABASE).unwrap();
++        // The trigger cannot run here, so add the known message without it.
++        db.execute_batch(
++            "DROP TRIGGER needs_messages;
++             INSERT INTO message (guid, text, handle_id, service, date) VALUES ('known', 'From the database', 2, 'iMessage', 600000000);
++             INSERT INTO chat_message_join VALUES (2, 1);
++             CREATE TRIGGER needs_messages AFTER INSERT ON message BEGIN SELECT only_in_messages(new.ROWID); END;",
++        )
++        .unwrap();
++        for (index, transcript) in transcripts.iter().enumerate() {
++            folder.save(&format!("2018-01-0{}/Kim.ichat", index + 1), transcript);
++        }
++        folder
++    }
++
++    fn db(&self) -> PathBuf {
++        self.0.join("chat.db")
++    }
++
++    fn save(&self, name: &str, transcript: &Value) {
++        save(&self.0.join("Archive").join(name), transcript);
++    }
++
++    fn run(&self, sql: &str) {
++        let db = Connection::open(self.db()).unwrap();
++        db.execute_batch(sql).unwrap();
++    }
++
++    /// Merge, then read one column of every row the query returns.
++    fn merged(&self, sql: &str) -> Vec<String> {
++        let temp = merge_transcripts(&self.db(), None).expect("messages to add");
++        rows(temp.path(), sql)
++    }
++}
++
++fn rows(path: &Path, sql: &str) -> Vec<String> {
++    let db = Connection::open(path).unwrap();
++    let mut statement = db.prepare(sql).unwrap();
++    statement
++        .query_map([], |row| row.get(0))
++        .unwrap()
++        .collect::<Result<_, _>>()
++        .unwrap()
++}
++
++fn direct(messages: &[Message]) -> Value {
++    transcript("iMessage", "", &[KIM], messages)
++}
++
++// MARK: Nothing to add
++#[test]
++fn does_nothing_without_an_archive() {
++    assert!(merge_transcripts(&Folder::new(&[]).db(), None).is_none());
++}
++
++#[test]
++fn does_nothing_when_the_database_has_every_message() {
++    let folder = Folder::new(&[direct(&[message("known", 6e8, Some(KIM), "Saved")])]);
++    assert!(merge_transcripts(&folder.db(), None).is_none());
++}
++
++#[test]
++fn does_nothing_when_the_database_is_missing_or_unusable() {
++    let folder = Folder::new(&[direct(&[message("A", 5e8, Some(KIM), "Hello")])]);
++    assert!(merge_transcripts(&folder.0.join("other.db"), None).is_none());
++
++    folder.run("DROP TABLE chat");
++    assert!(merge_transcripts(&folder.db(), None).is_none());
++}
++
++// MARK: Messages
++#[test]
++fn adds_missing_messages_to_their_conversation() {
++    let folder = Folder::new(&[
++        direct(&[
++            message("B", 500_000_060.9, None, "Second"),
++            message("A", 500_000_000.0, Some(KIM), "First"),
++        ]),
++        // Messages saves a conversation again when it is reopened.
++        direct(&[
++            message("A", 500_000_000.0, Some(KIM), "First"),
++            message("known", 6e8, Some(KIM), "Changed"),
++        ]),
++    ]);
++
++    assert_eq!(
++        folder.merged(
++            "SELECT concat_ws('|', j.chat_id, m.guid, m.text, m.handle_id, m.date, m.is_from_me)
++             FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID ORDER BY m.date"
++        ),
++        [
++            "2|A|First|2|500000000|0",
++            "2|B|Second|0|500000060|1",
++            "2|known|From the database|2|600000000|0",
++        ]
++    );
++}
++
++#[test]
++fn matches_the_date_unit_of_the_database() {
++    let folder = Folder::new(&[direct(&[message("A", 500_000_000.5, Some(KIM), "Hello")])]);
++    folder.run(&format!(
++        "DROP TRIGGER needs_messages; UPDATE message SET date = date * {TIMESTAMP_FACTOR}"
++    ));
++
++    assert_eq!(
++        folder.merged("SELECT CAST(date AS TEXT) FROM message WHERE guid = 'A'"),
++        ["500000000500000000"]
++    );
++}
++
++#[test]
++fn reads_messages_still_in_the_write_ahead_log() {
++    let folder = Folder::new(&[direct(&[message("A", 5e8, Some(KIM), "Hello")])]);
++    let open = Connection::open(folder.db()).unwrap();
++    open.execute_batch(
++        "PRAGMA journal_mode = WAL; DROP TRIGGER needs_messages;
++         INSERT INTO message (guid, text, date) VALUES ('new', 'Just sent', 700000000);",
++    )
++    .unwrap();
++
++    assert_eq!(
++        folder.merged("SELECT guid FROM message ORDER BY date"),
++        ["A", "known", "new"]
++    );
++}
++
++#[test]
++fn keeps_repeated_old_messages_without_a_guid_once() {
++    let old = Message {
++        guid: None,
++        ..message("", 5e8, Some(KIM), "Hello")
++    };
++    let folder = Folder::new(&[
++        direct(std::slice::from_ref(&old)),
++        direct(std::slice::from_ref(&old)),
++    ]);
++    assert_eq!(
++        folder.merged("SELECT text FROM message WHERE guid != 'known'"),
++        ["Hello"]
++    );
++}
++
++#[test]
++fn skips_files_it_cannot_read() {
++    let folder = Folder::new(&[direct(&[message("A", 5e8, Some(KIM), "Hello")])]);
++    let day = folder.0.join("Archive/2018-01-01");
++    write(day.join("damaged.ichat"), b"bplist00 not really").unwrap();
++    write(day.join("empty.ichat"), b"").unwrap();
++    write(day.join("notes.txt"), b"hello").unwrap();
++    folder.save(
++        "2018-01-01/._Kim.ichat",
++        &direct(&[message("hidden", 5e8, Some(KIM), "Hello")]),
++    );
++
++    assert_eq!(
++        folder.merged("SELECT guid FROM message ORDER BY date"),
++        ["A", "known"]
++    );
++}
++
++// MARK: Conversations
++#[test]
++fn matches_however_the_phone_number_is_written() {
++    let folder = Folder::new(&[transcript(
++        "iMessage",
++        "",
++        &["(555) 555-0100"],
++        &[message("A", 5e8, Some("5555550100"), "Hello")],
++    )]);
++    let sql = "SELECT concat_ws('|', chat_id, (SELECT handle_id FROM message m WHERE m.ROWID = message_id)) FROM chat_message_join ORDER BY message_id";
++    assert_eq!(folder.merged(sql), ["2|2", "2|2"]);
++}
++
++#[test]
++fn adds_conversations_the_database_does_not_have() {
++    let folder = Folder::new(&[
++        transcript(
++            "iMessage",
++            "",
++            &[SAM],
++            &[message("A", 5e8, Some(SAM), "One")],
++        ),
++        transcript(
++            "iMessage",
++            "chat77",
++            &[KIM, SAM],
++            &[message("B", 5e8 + 1.0, Some(SAM), "Two")],
++        ),
++    ]);
++    assert_eq!(
++        folder.merged(
++            "SELECT concat_ws('|', c.guid, c.style, c.chat_identifier, c.service_name,
++                (SELECT group_concat(h.id, ',' ORDER BY h.id) FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id WHERE j.chat_id = c.ROWID),
++                (SELECT group_concat(m.guid) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id WHERE j.chat_id = c.ROWID))
++             FROM chat c WHERE c.ROWID > 2 ORDER BY c.guid"
++        ),
++        [
++            "iMessage;+;chat77|43|chat77|iMessage|+15555550100,sam@example.com|B",
++            "iMessage;-;sam@example.com|45|sam@example.com|iMessage|sam@example.com|A",
++        ]
++    );
++}
++
++#[test]
++fn keeps_a_group_apart_from_a_member_with_the_same_identifier() {
++    let folder = Folder::new(&[transcript(
++        "iMessage",
++        KIM,
++        &[KIM, SAM],
++        &[message("A", 5e8, Some(KIM), "Hello")],
++    )]);
++    let chats = folder.merged("SELECT CAST(chat_id AS TEXT) FROM chat_message_join");
++    assert_eq!(chats.len(), 2);
++    assert_ne!(chats[0], chats[1]);
++}
++
++#[test]
++fn added_conversations_keep_their_id_when_the_database_grows() {
++    let folder = Folder::new(&[transcript(
++        "iMessage",
++        "",
++        &[SAM],
++        &[message("A", 5e8, Some(SAM), "Hello")],
++    )]);
++    let sql = "SELECT CAST(ROWID AS TEXT) FROM chat WHERE chat_identifier = 'sam@example.com'";
++    let before = folder.merged(sql);
++    folder.run("INSERT INTO chat (guid, chat_identifier) VALUES ('iMessage;-;new', 'new')");
++
++    assert_eq!(folder.merged(sql), before);
++    let id: i64 = before[0].parse().unwrap();
++    assert!(id >= FIRST_ADDED_CHAT && i32::try_from(id).is_ok());
++}
++
++// MARK: Attachments
++#[test]
++fn finds_attached_files_on_disk() {
++    let text = placeholders(4);
++    let mut photos = message("A", 5e8, Some(KIM), &text);
++    photos.files = &[
++        ("G1", "one.jpeg"),
++        ("G2", "two.mov"),
++        ("G3", "gone.png"),
++        ("G4", "known.gif"),
++    ];
++    let folder = Folder::new(&[direct(&[photos])]);
++    folder.run("INSERT INTO attachment (guid, filename) VALUES ('G4', 'kept')");
++    let attachments = folder.0.join("Attachments");
++    for (path, content) in [
++        ("0a/10/G1/one.jpeg", "12345"),
++        ("0a/10/G1/other.jpeg", "wrong"),
++        ("0a/10/G1/._one.jpeg", "hidden"),
++        ("ff/15/G2/renamed.mov", "123"),
++        // Another photo's file must never stand in for a missing one.
++        ("ff/15/G9/gone.png", "not this one"),
++    ] {
++        let path = attachments.join(path);
++        create_dir_all(path.parent().unwrap()).unwrap();
++        write(path, content).unwrap();
++    }
++
++    let actual = folder.merged(
++        "SELECT concat_ws('|', a.guid, replace(coalesce(a.filename, 'missing'), '\\', '/'), a.transfer_name, a.mime_type, a.total_bytes)
++         FROM message_attachment_join j JOIN attachment a ON a.ROWID = j.attachment_id ORDER BY j.ROWID",
++    );
++    let root = attachments.to_string_lossy().replace('\\', "/");
++    assert_eq!(
++        actual,
++        [
++            format!("G1|{root}/0a/10/G1/one.jpeg|one.jpeg|image/jpeg|5"),
++            format!("G2|{root}/ff/15/G2/renamed.mov|two.mov|video/quicktime|3"),
++            "G3|missing|gone.png|image/png|0".to_string(),
++            "G4|kept|0".to_string(),
++        ]
++    );
++}
++
++#[test]
++fn guesses_types_from_names() {
++    assert_eq!(mime_type("IMG_0001.JPG"), Some("image/jpeg"));
++    assert_eq!(mime_type("clip.MOV"), Some("video/quicktime"));
++    assert_eq!(mime_type("unknown.xyz"), None);
++    assert_eq!(mime_type("none"), None);
++}
++
++#[test]
++fn normalizes_addresses() {
++    for written in [
++        "+15555550100",
++        "15555550100",
++        "5555550100",
++        "+1 (555) 555-0100",
++    ] {
++        assert_eq!(normalize_address(written), "+15555550100");
++    }
++    assert_eq!(normalize_address("Sam@Example.com"), "sam@example.com");
++    assert_eq!(normalize_address("+447700900123"), "+447700900123");
++    assert_eq!(normalize_address("22395"), "22395");
++}
++
++// MARK: Data source
++fn options(folder: &Folder) -> Options {
++    let mut options = Options::fake_options(ExportType::Txt);
++    options.db_path = folder.db();
++    options
++}
++
++#[test]
++fn data_source_reads_the_merged_copy_and_cleans_up() {
++    let folder = Folder::new(&[direct(&[message("A", 5e8, Some(KIM), "Hello")])]);
++    let original = read(folder.db()).unwrap();
++
++    let source = DataSource::from(&options(&folder)).unwrap();
++    let count: i64 = source
++        .db()
++        .query_row("SELECT count(*) FROM message", [], |row| row.get(0))
++        .unwrap();
++    let temp = PathBuf::from(source.db().path().unwrap());
++    assert_eq!(count, 2);
++    assert_ne!(temp, folder.db());
++    assert!(temp.is_file());
++
++    drop(source);
++    assert!(!temp.exists());
++    assert_eq!(read(folder.db()).unwrap(), original);
++}
++
++#[test]
++fn data_source_finds_the_archive_in_the_attachment_root() {
++    let folder = Folder::new(&[direct(&[message("A", 5e8, Some(KIM), "Hello")])]);
++    let elsewhere = unique_test_dir("archive-db").join("copy.db");
++    std::fs::copy(folder.db(), &elsewhere).unwrap();
++    let mut options = options(&folder);
++    options.db_path = elsewhere;
++    options.attachment_root = Some(folder.0.to_string_lossy().into_owned());
++
++    let source = DataSource::from(&options).unwrap();
++    let count: i64 = source
++        .db()
++        .query_row("SELECT count(*) FROM message", [], |row| row.get(0))
++        .unwrap();
++    assert_eq!(count, 2);
++}
++
++#[test]
++fn data_source_opens_the_original_when_there_is_nothing_to_add() {
++    let folder = Folder::new(&[]);
++    let options = options(&folder);
++    assert_eq!(options.platform, Platform::macOS);
++    let source = DataSource::from(&options).unwrap();
++    assert_eq!(
++        PathBuf::from(source.db().path().unwrap())
++            .canonicalize()
++            .unwrap(),
++        folder.db().canonicalize().unwrap()
++    );
++}
+diff --git a/imessage-exporter/src/app/archive/transcript.rs b/imessage-exporter/src/app/archive/transcript.rs
+new file mode 100644
+index 0000000..d670be4
+--- /dev/null
++++ b/imessage-exporter/src/app/archive/transcript.rs
+@@ -0,0 +1,581 @@
++/*!
++ Parser for the `.ichat` transcripts Messages saves when it keeps history.
++
++ A transcript is a property list written by `NSKeyedArchiver`: every object lives in one flat
++ `$objects` array and refers to other objects by index. Files come from customers' disks, so
++ nothing here may assume a field is present or has the expected type.
++*/
++
++use std::{
++    path::Path,
++    time::{SystemTime, UNIX_EPOCH},
++};
++
++use imessage_database::{
++    plist::{Dictionary, Value},
++    util::dates::MESSAGES_EPOCH_UNIX_SECS,
++};
++
++/// Placeholder Messages leaves in the text where an attachment belongs.
++const ATTACHMENT_CHAR: char = '\u{FFFC}';
++/// `Flags` bit set on messages sent by the account owner.
++const FROM_ME: i64 = 4;
++/// Latest plausible date, in seconds since the Messages epoch (the year 2318).
++const MAX_SECONDS: f64 = 1e10;
++
++/// One saved transcript: a conversation, or one day of it.
++#[derive(Debug, PartialEq)]
++pub(super) struct Transcript {
++    pub service: String,
++    /// Group chat identifier. `None` for a one-on-one conversation.
++    pub room: Option<String>,
++    /// Everyone in the conversation except the account owner.
++    pub others: Vec<String>,
++    pub messages: Vec<SavedMessage>,
++}
++
++#[derive(Debug, PartialEq)]
++pub(super) struct SavedMessage {
++    /// Matches `message.guid`. Missing from transcripts written by old versions of iChat.
++    pub guid: Option<String>,
++    /// Seconds since the Messages epoch.
++    pub seconds: f64,
++    /// `None` when the account owner sent the message.
++    pub sender: Option<String>,
++    /// Holds one [`ATTACHMENT_CHAR`] per entry in `files`, in the same order.
++    pub text: String,
++    pub files: Vec<SavedFile>,
++}
++
++#[derive(Debug, PartialEq)]
++pub(super) struct SavedFile {
++    /// Matches `attachment.guid` and the name of the folder that holds the file.
++    pub guid: String,
++    pub name: Option<String>,
++}
++
++impl Transcript {
++    pub(super) fn from_file(path: &Path) -> Result<Self, String> {
++        let value = Value::from_file(path).map_err(|why| why.to_string())?;
++        Self::from_plist(&value).ok_or_else(|| "not a Messages transcript".to_string())
++    }
++
++    pub(super) fn from_plist(value: &Value) -> Option<Self> {
++        let file = value.as_dictionary()?;
++        let archive = KeyedArchive(file.get("$objects")?.as_array()?);
++        let top = file.get("$top")?.as_dictionary()?;
++        let root = archive.list(top.get("root")?)?;
++        let metadata = top
++            .get("metadata")
++            .map(|value| archive.pairs(value))
++            .unwrap_or_default();
++        let metadata_text = |key: &str| {
++            metadata
++                .iter()
++                .find(|(name, _)| *name == key)
++                .and_then(|(_, value)| archive.text(value))
++                .filter(|text| !text.is_empty())
++        };
++
++        let mut messages = None;
++        let mut others: Vec<String> = Vec::new();
++        for item in &root {
++            let Some(entries) = archive.list(item) else {
++                continue;
++            };
++            let entries: Vec<&Dictionary> = entries
++                .into_iter()
++                .filter_map(|entry| archive.object(entry)?.as_dictionary())
++                .collect();
++            if entries.iter().any(|entry| entry.contains_key("Time")) {
++                messages = Some(entries);
++            } else {
++                for id in entries.iter().filter_map(|entry| archive.person(entry)) {
++                    if !others.contains(&id) {
++                        others.push(id);
++                    }
++                }
++            }
++        }
++
++        Some(Self {
++            service: metadata_text("Service")
++                .or_else(|| archive.text(root.first()?))
++                .filter(|service| !service.is_empty())
++                .unwrap_or("iMessage")
++                .to_string(),
++            room: metadata_text("ChatRoom").map(ToString::to_string),
++            others,
++            messages: messages
++                .unwrap_or_default()
++                .into_iter()
++                .filter_map(|message| archive.message(message))
++                .collect(),
++        })
++    }
++}
++
++/// The `$objects` array of a keyed archive.
++struct KeyedArchive<'a>(&'a [Value]);
++
++impl<'a> KeyedArchive<'a> {
++    /// Follow a reference to the object it names. Object 0 stands for `nil`.
++    fn object(&self, value: &'a Value) -> Option<&'a Value> {
++        match value {
++            Value::Uid(uid) if uid.get() == 0 => None,
++            Value::Uid(uid) => self.0.get(usize::try_from(uid.get()).ok()?),
++            other => Some(other),
++        }
++    }
++
++    /// Read a string, unwrapping `NSMutableString` and `NSAttributedString`.
++    fn text(&self, value: &'a Value) -> Option<&'a str> {
++        let mut value = self.object(value)?;
++        // An attributed string holds a mutable string, which holds the text. The bound keeps a
++        // damaged file that refers to itself from looping.
++        for _ in 0..4 {
++            match value {
++                Value::String(text) => return Some(text),
++                Value::Dictionary(object) => {
++                    let inner = object.get("NS.string").or_else(|| object.get("NSString"))?;
++                    value = self.object(inner)?;
++                }
++                _ => return None,
++            }
++        }
++        None
++    }
++
++    fn list(&self, value: &'a Value) -> Option<Vec<&'a Value>> {
++        let items = self.object(value)?.as_dictionary()?.get("NS.objects")?;
++        Some(items.as_array()?.iter().collect())
++    }
++
++    fn pairs(&self, value: &'a Value) -> Vec<(&'a str, &'a Value)> {
++        let Some(object) = self.object(value).and_then(Value::as_dictionary) else {
++            return Vec::new();
++        };
++        let part = |key| object.get(key).and_then(Value::as_array);
++        let (Some(keys), Some(values)) = (part("NS.keys"), part("NS.objects")) else {
++            return Vec::new();
++        };
++        keys.iter()
++            .zip(values)
++            .filter_map(|(key, value)| Some((self.text(key)?, value)))
++            .collect()
++    }
++
++    /// Read the phone number or email address of a `Presentity`.
++    fn person(&self, person: &'a Dictionary) -> Option<String> {
++        let id = self.text(person.get("ID")?)?.trim();
++        // Addresses may carry a type, as in `e:name@example.com`.
++        let id = ["a:", "e:", "p:", "E:", "P:"]
++            .iter()
++            .find_map(|prefix| id.strip_prefix(prefix))
++            .unwrap_or(id);
++        (!id.is_empty()).then(|| id.to_string())
++    }
++
++    fn seconds(&self, value: &'a Value) -> Option<f64> {
++        let value = self.object(value)?;
++        let seconds = match value {
++            Value::Date(date) => {
++                let unix = SystemTime::from(*date).duration_since(UNIX_EPOCH).ok()?;
++                #[allow(clippy::cast_precision_loss)]
++                let epoch = MESSAGES_EPOCH_UNIX_SECS as f64;
++                unix.as_secs_f64() - epoch
++            }
++            _ => value.as_dictionary()?.get("NS.time")?.as_real()?,
++        };
++        (0.0..MAX_SECONDS).contains(&seconds).then_some(seconds)
++    }
++
++    /// Read an `InstantMessage`. Notices such as "Kim left the conversation" have no sender, and
++    /// some entries have no content; neither is a message anyone wrote.
++    fn message(&self, message: &'a Dictionary) -> Option<SavedMessage> {
++        let seconds = self.seconds(message.get("Time")?)?;
++        let from_me = message
++            .get("Flags")
++            .and_then(Value::as_signed_integer)
++            .is_some_and(|flags| flags & FROM_ME != 0);
++        let sender = if from_me {
++            None
++        } else {
++            Some(self.person(self.object(message.get("Sender")?)?.as_dictionary()?)?)
++        };
++
++        let body = message.get("MessageText")?;
++        let files = self.files(body);
++        let mut text = self.text(body).unwrap_or_default().to_string();
++        let placeholders = text.matches(ATTACHMENT_CHAR).count();
++        text.extend((placeholders..files.len()).map(|_| ATTACHMENT_CHAR));
++        if text.trim().is_empty() {
++            return None;
++        }
++
++        Some(SavedMessage {
++            guid: message
++                .get("GUID")
++                .and_then(|guid| self.text(guid))
++                .filter(|guid| !guid.is_empty())
++                .map(ToString::to_string),
++            seconds,
++            sender,
++            text,
++            files,
++        })
++    }
++
++    /// List the files in an attributed string, in the order they appear.
++    fn files(&self, body: &'a Value) -> Vec<SavedFile> {
++        let Some(attributes) = self
++            .object(body)
++            .and_then(Value::as_dictionary)
++            .and_then(|body| body.get("NSAttributes"))
++        else {
++            return Vec::new();
++        };
++        // Text in a single style stores its attributes directly rather than in a list.
++        let is_single = self
++            .object(attributes)
++            .and_then(Value::as_dictionary)
++            .is_some_and(|object| object.contains_key("NS.keys"));
++        let runs = if is_single {
++            vec![attributes]
++        } else {
++            self.list(attributes).unwrap_or_default()
++        };
++
++        let mut files: Vec<SavedFile> = Vec::new();
++        for run in runs {
++            let pairs = self.pairs(run);
++            let find = |key: &str| {
++                pairs
++                    .iter()
++                    .find(|(name, _)| *name == key)
++                    .and_then(|(_, value)| self.text(value))
++            };
++            if let Some(guid) = find("__kIMFileTransferGUIDAttributeName")
++                && !files.iter().any(|file| file.guid == guid)
++            {
++                files.push(SavedFile {
++                    guid: guid.to_string(),
++                    name: find("__kIMFilenameAttributeName").map(ToString::to_string),
++                });
++            }
++        }
++        files
++    }
++}
++
++/// Builds transcripts the way Messages writes them.
++#[cfg(test)]
++pub(super) mod fixture {
++    use super::{ATTACHMENT_CHAR, FROM_ME, Path, Value};
++    use imessage_database::plist::{Dictionary, Uid};
++
++    #[derive(Clone)]
++    pub struct Message<'a> {
++        pub guid: Option<&'a str>,
++        pub seconds: f64,
++        /// `None` when sent by the account owner.
++        pub sender: Option<&'a str>,
++        pub text: &'a str,
++        /// GUID and name of each attached file.
++        pub files: &'a [(&'a str, &'a str)],
++    }
++
++    pub fn message<'a>(
++        guid: &'a str,
++        seconds: f64,
++        sender: Option<&'a str>,
++        text: &'a str,
++    ) -> Message<'a> {
++        Message {
++            guid: Some(guid),
++            seconds,
++            sender,
++            text,
++            files: &[],
++        }
++    }
++
++    struct Builder(Vec<Value>);
++
++    impl Builder {
++        fn add(&mut self, value: impl Into<Value>) -> Value {
++            self.0.push(value.into());
++            Value::Uid(Uid::new(self.0.len() as u64 - 1))
++        }
++
++        fn object(&mut self, fields: Vec<(&str, Value)>) -> Value {
++            let fields = fields.into_iter().map(|(k, v)| (k.to_string(), v));
++            self.add(Value::Dictionary(fields.collect::<Dictionary>()))
++        }
++
++        fn list(&mut self, items: Vec<Value>) -> Value {
++            self.object(vec![("NS.objects", Value::Array(items))])
++        }
++
++        fn map(&mut self, pairs: Vec<(&str, Value)>) -> Value {
++            let (keys, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
++            let keys = keys.into_iter().map(|key| self.add(key)).collect();
++            self.object(vec![
++                ("NS.keys", Value::Array(keys)),
++                ("NS.objects", Value::Array(values)),
++            ])
++        }
++
++        fn person(&mut self, id: &str) -> Value {
++            let id = self.add(id);
++            self.object(vec![("ID", id)])
++        }
++    }
++
++    pub fn transcript(service: &str, room: &str, others: &[&str], messages: &[Message]) -> Value {
++        let mut b = Builder(vec![Value::from("$null")]);
++        let nil = Value::Uid(Uid::new(0));
++
++        let mut saved = Vec::new();
++        for message in messages {
++            let sender = b.person(message.sender.unwrap_or("a:me@example.com"));
++            let time = b.object(vec![("NS.time", Value::Real(message.seconds))]);
++            let text = b.add(message.text);
++            let text = b.object(vec![("NS.string", text)]);
++            let style = b.add("Helvetica 12");
++            let plain = b.map(vec![("NSFont", style.clone())]);
++            let attributes = if message.files.is_empty() {
++                plain
++            } else {
++                let mut runs = vec![plain];
++                for (guid, name) in message.files {
++                    let guid = b.add(*guid);
++                    let name = b.add(*name);
++                    runs.push(b.map(vec![
++                        ("NSFont", style.clone()),
++                        ("__kIMFileTransferGUIDAttributeName", guid),
++                        ("__kIMFilenameAttributeName", name),
++                    ]));
++                }
++                b.list(runs)
++            };
++            let body = b.object(vec![("NSString", text), ("NSAttributes", attributes)]);
++            let guid = message.guid.map_or(nil.clone(), |guid| b.add(guid));
++            let flags = 1 | if message.sender.is_none() { FROM_ME } else { 0 };
++            saved.push(b.object(vec![
++                ("Sender", sender),
++                ("Time", time),
++                ("Flags", Value::from(flags)),
++                ("MessageText", body),
++                ("GUID", guid),
++            ]));
++        }
++
++        let messages = b.list(saved);
++        let people = others.iter().map(|id| b.person(id)).collect();
++        let people = b.list(people);
++        let service = b.add(service);
++        let room = b.add(room);
++        let empty = b.add("");
++        let root = b.list(vec![
++            service.clone(),
++            empty.clone(),
++            messages,
++            people,
++            empty,
++            Value::from(2),
++        ]);
++        let metadata = b.map(vec![("Service", service), ("ChatRoom", room)]);
++
++        let top = [("root", root), ("metadata", metadata)];
++        let top = top.into_iter().map(|(k, v)| (k.to_string(), v));
++        let file = [
++            ("$archiver", Value::from("NSKeyedArchiver")),
++            ("$top", Value::Dictionary(top.collect())),
++            ("$objects", Value::Array(b.0)),
++        ];
++        Value::Dictionary(file.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
++    }
++
++    pub fn write(path: &Path, transcript: &Value) {
++        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++        transcript.to_file_binary(path).unwrap();
++    }
++
++    /// Text holding one placeholder per file.
++    pub fn placeholders(count: usize) -> String {
++        std::iter::repeat_n(ATTACHMENT_CHAR, count).collect()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{
++        KeyedArchive, SavedFile, Transcript, Value,
++        fixture::{Message, message, placeholders, transcript},
++    };
++    use imessage_database::plist::{Dictionary, Uid};
++
++    const KIM: &str = "+15555550100";
++
++    #[test]
++    fn reads_a_one_on_one_conversation() {
++        let plist = transcript(
++            "iMessage",
++            "",
++            &[KIM],
++            &[
++                message("A", 500_000_000.5, Some(KIM), "Hello"),
++                message("B", 500_000_060.0, None, "Hi 👋"),
++            ],
++        );
++        let actual = Transcript::from_plist(&plist).unwrap();
++
++        assert_eq!(actual.service, "iMessage");
++        assert_eq!(actual.room, None);
++        assert_eq!(actual.others, [KIM]);
++        assert_eq!(actual.messages.len(), 2);
++        assert_eq!(actual.messages[0].guid.as_deref(), Some("A"));
++        assert_eq!(actual.messages[0].seconds, 500_000_000.5);
++        assert_eq!(actual.messages[0].sender.as_deref(), Some(KIM));
++        assert_eq!(actual.messages[0].text, "Hello");
++        assert_eq!(actual.messages[1].sender, None);
++        assert_eq!(actual.messages[1].text, "Hi 👋");
++    }
++
++    #[test]
++    fn reads_a_group_conversation() {
++        let plist = transcript(
++            "SMS",
++            "chat123",
++            &[KIM, "e:sam@example.com"],
++            &[message("A", 5.0, Some("e:sam@example.com"), "Hello")],
++        );
++        let actual = Transcript::from_plist(&plist).unwrap();
++
++        assert_eq!(actual.service, "SMS");
++        assert_eq!(actual.room.as_deref(), Some("chat123"));
++        assert_eq!(actual.others, [KIM, "sam@example.com"]);
++        assert_eq!(
++            actual.messages[0].sender.as_deref(),
++            Some("sam@example.com")
++        );
++    }
++
++    #[test]
++    fn reads_files_in_order() {
++        let text = format!("Look {} wow", placeholders(2));
++        let mut with_files = message("A", 5.0, Some(KIM), &text);
++        with_files.files = &[("F1", "one.jpeg"), ("F2", "two.png")];
++        let plist = transcript("iMessage", "", &[KIM], &[with_files]);
++        let actual = Transcript::from_plist(&plist).unwrap();
++
++        let file = |guid: &str, name: &str| SavedFile {
++            guid: guid.to_string(),
++            name: Some(name.to_string()),
++        };
++        assert_eq!(
++            actual.messages[0].files,
++            [file("F1", "one.jpeg"), file("F2", "two.png")]
++        );
++        assert_eq!(actual.messages[0].text, text);
++    }
++
++    #[test]
++    fn adds_placeholders_the_text_is_missing() {
++        let mut with_file = message("A", 5.0, Some(KIM), "Look");
++        with_file.files = &[("F1", "one.jpeg")];
++        let plist = transcript("iMessage", "", &[KIM], &[with_file]);
++        let actual = Transcript::from_plist(&plist).unwrap();
++
++        assert_eq!(actual.messages[0].text, format!("Look{}", placeholders(1)));
++    }
++
++    #[test]
++    fn skips_entries_that_are_not_messages() {
++        let plist = transcript(
++            "iMessage",
++            "",
++            &[KIM],
++            &[
++                message("empty", 5.0, Some(KIM), " \n"),
++                message("no sender", 5.0, Some(""), "Kim went offline"),
++                message("bad date", f64::NAN, Some(KIM), "Hello"),
++                message("far date", 1e300, Some(KIM), "Hello"),
++                message("good", 5.0, Some(KIM), "Hello"),
++            ],
++        );
++        let actual = Transcript::from_plist(&plist).unwrap();
++
++        assert_eq!(actual.messages.len(), 1);
++        assert_eq!(actual.messages[0].guid.as_deref(), Some("good"));
++    }
++
++    #[test]
++    fn keeps_messages_without_a_guid() {
++        let old = Message {
++            guid: None,
++            ..message("", 5.0, Some(KIM), "Hello")
++        };
++        let plist = transcript("AIM", "", &[KIM], &[old]);
++        let actual = Transcript::from_plist(&plist).unwrap();
++
++        assert_eq!(actual.messages[0].guid, None);
++    }
++
++    #[test]
++    fn rejects_other_property_lists() {
++        assert_eq!(Transcript::from_plist(&Value::from("hello")), None);
++        assert_eq!(
++            Transcript::from_plist(&Value::Dictionary(Dictionary::new())),
++            None
++        );
++    }
++
++    #[test]
++    fn survives_damaged_files() {
++        // Release builds abort on a panic, so one bad file would end the whole export.
++        let mut photo = message("A", 5.0, Some(KIM), "Look");
++        photo.files = &[("F1", "one.jpeg")];
++        let mut intact = Vec::new();
++        transcript("iMessage", "chat1", &[KIM], &[photo])
++            .to_writer_binary(&mut intact)
++            .unwrap();
++
++        // A fixed xorshift sequence keeps failures repeatable.
++        let mut state = 0x2545_f491_4f6c_dd1d_u64;
++        let mut random = |limit: usize| {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            usize::try_from(state % limit as u64).unwrap()
++        };
++        let rounds = std::env::var("DAMAGE_ROUNDS").map_or(5_000, |n| n.parse().unwrap());
++        for _ in 0..rounds {
++            let mut bytes = intact.clone();
++            for _ in 0..=random(4) {
++                let index = random(bytes.len());
++                bytes[index] = u8::try_from(random(256)).unwrap();
++            }
++            if random(4) == 0 {
++                bytes.truncate(random(bytes.len()));
++            }
++            if let Ok(value) = Value::from_reader(std::io::Cursor::new(bytes)) {
++                let _ = Transcript::from_plist(&value);
++            }
++        }
++    }
++
++    #[test]
++    fn survives_references_that_loop_or_lead_nowhere() {
++        let mut itself = Dictionary::new();
++        itself.insert("NS.string".to_string(), Value::Uid(Uid::new(1)));
++        let objects = [Value::from("$null"), Value::Dictionary(itself)];
++        let archive = KeyedArchive(&objects);
++
++        assert_eq!(archive.text(&Value::Uid(Uid::new(0))), None);
++        assert_eq!(archive.text(&Value::Uid(Uid::new(1))), None);
++        assert_eq!(archive.text(&Value::Uid(Uid::new(99))), None);
++        assert_eq!(archive.text(&Value::Uid(Uid::new(u64::MAX))), None);
++    }
++}
 diff --git a/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs b/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs
 index 81b9da8..305d16d 100644
 --- a/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs
@@ -783,6 +2523,85 @@ index 3fb9c25..5319576 100644
          assert!(exists("ls"));
      }
  
+diff --git a/imessage-exporter/src/app/data_source.rs b/imessage-exporter/src/app/data_source.rs
+index 2e84ac8..6628fbf 100644
+--- a/imessage-exporter/src/app/data_source.rs
++++ b/imessage-exporter/src/app/data_source.rs
+@@ -11,6 +11,7 @@ use imessage_database::{
+ };
+ 
+ use crate::app::{
++    archive::merge_transcripts,
+     compatibility::backup::{
+         decrypt_backup, get_decrypted_contacts_database, get_decrypted_message_database,
+     },
+@@ -19,12 +20,16 @@ use crate::app::{
+     options::Options,
+ };
+ 
+-/// A decrypted temporary database file, removed from disk when dropped.
+-struct TempDatabase(PathBuf);
++/// A temporary database file, removed from disk when dropped.
++pub(super) struct TempDatabase(PathBuf);
+ 
+ impl TempDatabase {
++    pub(super) fn new(path: PathBuf) -> Self {
++        Self(path)
++    }
++
+     /// Borrow the path, e.g. to open a connection to it.
+-    fn path(&self) -> &Path {
++    pub(super) fn path(&self) -> &Path {
+         &self.0
+     }
+ }
+@@ -54,9 +59,9 @@ pub struct DataSource {
+     pub contacts_index: ContactsIndex,
+     /// Encrypted iOS backup when one was opened.
+     pub backup: Option<Backup>,
+-    /// A temporary decrypted messages database this `DataSource` owns; its own
+-    /// [`Drop`] removes the file. `None` when the messages database is a real
+-    /// on-disk file (macOS, or iOS with an unencrypted backup).
++    /// A temporary messages database this `DataSource` owns: a decrypted iOS
++    /// backup, or a macOS database merged with saved transcripts. Its own
++    /// [`Drop`] removes the file. `None` when reading the original database.
+     temp_messages_db: Option<TempDatabase>,
+ }
+ 
+@@ -70,12 +75,18 @@ impl DataSource {
+         // probed once below, so the messages path for an encrypted backup must
+         // point at the decrypted temporary file.
+         let (messages_path, contacts_index, backup, temp_messages_db) = match options.platform {
+-            Platform::macOS => (
+-                options.get_db_path(),
+-                Self::get_contacts_index(options.contacts_path.as_deref()).unwrap_or_default(),
+-                None,
+-                None,
+-            ),
++            Platform::macOS => {
++                let db_path = options.get_db_path();
++                let merged = merge_transcripts(&db_path, options.attachment_root.as_deref());
++                (
++                    merged
++                        .as_ref()
++                        .map_or(db_path, |merged| merged.path().to_path_buf()),
++                    Self::get_contacts_index(options.contacts_path.as_deref()).unwrap_or_default(),
++                    None,
++                    merged,
++                )
++            }
+             Platform::iOS => match decrypt_backup(options)? {
+                 Some(backup) => {
+                     let messages_db = TempDatabase(get_decrypted_message_database(&backup)?);
+diff --git a/imessage-exporter/src/app/mod.rs b/imessage-exporter/src/app/mod.rs
+index d1793b7..71fa9e0 100644
+--- a/imessage-exporter/src/app/mod.rs
++++ b/imessage-exporter/src/app/mod.rs
+@@ -1,3 +1,4 @@
++mod archive;
+ pub mod compatibility;
+ pub mod contacts;
+ pub mod data_source;
 diff --git a/imessage-exporter/src/app/options.rs b/imessage-exporter/src/app/options.rs
 index 859a6ea..121fc29 100644
 --- a/imessage-exporter/src/app/options.rs

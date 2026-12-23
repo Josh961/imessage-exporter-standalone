@@ -11,6 +11,7 @@ use imessage_database::{
 };
 
 use crate::app::{
+    archive::merge_transcripts,
     compatibility::backup::{
         decrypt_backup, get_decrypted_contacts_database, get_decrypted_message_database,
     },
@@ -19,12 +20,16 @@ use crate::app::{
     options::Options,
 };
 
-/// A decrypted temporary database file, removed from disk when dropped.
-struct TempDatabase(PathBuf);
+/// A temporary database file, removed from disk when dropped.
+pub(super) struct TempDatabase(PathBuf);
 
 impl TempDatabase {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     /// Borrow the path, e.g. to open a connection to it.
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -54,9 +59,9 @@ pub struct DataSource {
     pub contacts_index: ContactsIndex,
     /// Encrypted iOS backup when one was opened.
     pub backup: Option<Backup>,
-    /// A temporary decrypted messages database this `DataSource` owns; its own
-    /// [`Drop`] removes the file. `None` when the messages database is a real
-    /// on-disk file (macOS, or iOS with an unencrypted backup).
+    /// A temporary messages database this `DataSource` owns: a decrypted iOS
+    /// backup, or a macOS database merged with saved transcripts. Its own
+    /// [`Drop`] removes the file. `None` when reading the original database.
     temp_messages_db: Option<TempDatabase>,
 }
 
@@ -70,12 +75,18 @@ impl DataSource {
         // probed once below, so the messages path for an encrypted backup must
         // point at the decrypted temporary file.
         let (messages_path, contacts_index, backup, temp_messages_db) = match options.platform {
-            Platform::macOS => (
-                options.get_db_path(),
-                Self::get_contacts_index(options.contacts_path.as_deref()).unwrap_or_default(),
-                None,
-                None,
-            ),
+            Platform::macOS => {
+                let db_path = options.get_db_path();
+                let merged = merge_transcripts(&db_path, options.attachment_root.as_deref());
+                (
+                    merged
+                        .as_ref()
+                        .map_or(db_path, |merged| merged.path().to_path_buf()),
+                    Self::get_contacts_index(options.contacts_path.as_deref()).unwrap_or_default(),
+                    None,
+                    merged,
+                )
+            }
             Platform::iOS => match decrypt_backup(options)? {
                 Some(backup) => {
                     let messages_db = TempDatabase(get_decrypted_message_database(&backup)?);

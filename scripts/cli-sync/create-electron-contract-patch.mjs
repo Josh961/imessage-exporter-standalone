@@ -18,7 +18,14 @@ const metadata = readMetadata();
 const explicitTag = positional[0];
 const tag = explicitTag || metadata?.tag;
 const force = options.has('--force');
+// Files that exist only in this fork, so there is no upstream version to compare to.
+const forkOnlyFiles = [
+  'imessage-exporter/src/app/archive/mod.rs',
+  'imessage-exporter/src/app/archive/tests.rs',
+  'imessage-exporter/src/app/archive/transcript.rs',
+];
 const contractFiles = [
+  ...forkOnlyFiles,
   'imessage-database/src/tables/messages/message.rs',
   'imessage-database/src/tables/messages/query_parts.rs',
   'imessage-database/src/tables/messages/tests/query_tests.rs',
@@ -28,6 +35,8 @@ const contractFiles = [
   'imessage-exporter/src/app/compatibility/attachment_manager/manager.rs',
   'imessage-exporter/src/app/compatibility/backup.rs',
   'imessage-exporter/src/app/compatibility/models.rs',
+  'imessage-exporter/src/app/data_source.rs',
+  'imessage-exporter/src/app/mod.rs',
   'imessage-exporter/src/app/options.rs',
   'imessage-exporter/src/app/progress.rs',
   'imessage-exporter/src/app/runtime.rs',
@@ -86,6 +95,9 @@ function copyContractFiles(sourceDir, destDir) {
     const source = path.join(sourceDir, file);
     const destination = path.join(destDir, file);
     if (!fs.existsSync(source)) {
+      if (sourceDir === upstreamDir && forkOnlyFiles.includes(file)) {
+        continue;
+      }
       throw new Error(`Expected contract file is missing: ${source}`);
     }
     fs.mkdirSync(path.dirname(destination), { recursive: true });
@@ -151,7 +163,12 @@ try {
     patch = error.stdout || '';
   }
 
-  patch = patch.replaceAll('a/base/', 'a/').replaceAll('b/fork/', 'b/').replace(/\r\n/g, '\n');
+  // A file missing from upstream is listed as a/fork/ and b/fork/.
+  patch = patch
+    .replaceAll('a/base/', 'a/')
+    .replaceAll('a/fork/', 'a/')
+    .replaceAll('b/fork/', 'b/')
+    .replace(/\r\n/g, '\n');
   if (!patch.trim()) {
     throw new Error(`Generated patch is empty; refusing to overwrite ${patchPath}`);
   }

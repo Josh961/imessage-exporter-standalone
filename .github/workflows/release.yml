@@ -175,6 +175,11 @@ jobs:
     name: Build Windows
     runs-on: windows-latest
     needs: test
+    # Azure trusts sign-ins from this environment, whatever the release tag is.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -216,11 +221,41 @@ jobs:
         working-directory: electron-app
         run: npm run build
 
+      # Signing turns on once the AZURE_CLIENT_ID repository variable is set.
+      - name: Sign in to Azure
+        if: vars.AZURE_CLIENT_ID != ''
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # GitHub's sign-in token expires within minutes, so get the signing token
+      # now and let the Azure CLI cache it for the build.
+      - name: Get Azure signing token
+        if: vars.AZURE_CLIENT_ID != ''
+        shell: pwsh
+        run: az account get-access-token --resource https://codesigning.azure.net --output none
+
+      - name: Build signed Windows installer
+        if: vars.AZURE_CLIENT_ID != ''
+        working-directory: electron-app
+        run: npm exec -- electron-builder build --config electron-builder.signed.mjs --win nsis --x64 --publish never
+
+      - name: Check Windows signatures
+        if: vars.AZURE_CLIENT_ID != ''
+        working-directory: electron-app
+        shell: pwsh
+        run: ./scripts/check-windows-signatures.ps1
+
       - name: Build unsigned Windows installer
+        if: vars.AZURE_CLIENT_ID == ''
         working-directory: electron-app
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npm exec -- electron-builder build --win nsis --x64 --publish never
+        run: |
+          echo "::warning::AZURE_CLIENT_ID is not set. The Windows installer will be unsigned."
+          npm exec -- electron-builder build --win nsis --x64 --publish never
 
       - name: Verify packaged app
         working-directory: electron-app

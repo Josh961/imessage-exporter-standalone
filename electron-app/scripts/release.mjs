@@ -44,7 +44,7 @@ What this command does:
   5. Lets GitHub Actions build and publish the stable release assets:
      ${releaseAssets.join("\n     ")}
 
-Apple signing and notarization belong in GitHub Actions secrets. The Windows installer is intentionally unsigned.
+Apple signing and notarization belong in GitHub Actions secrets. The Windows installer is signed once the AZURE_* repository variables are set.
 `;
 
 function main() {

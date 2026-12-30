@@ -55,7 +55,7 @@ The stable download paths are:
 /releases/latest/download/imessage-exporter.exe
 ```
 
-Apple signing and notarization should be configured as GitHub repository secrets for the release workflow. Use `CSC_LINK` and `CSC_KEY_PASSWORD` for the Developer ID certificate, optionally `CSC_NAME`, plus one notarization credential set: `APPLE_API_KEY`/`APPLE_API_KEY_ID`/`APPLE_API_ISSUER`/`APPLE_TEAM_ID`, `APPLE_ID`/`APPLE_APP_SPECIFIC_PASSWORD`/`APPLE_TEAM_ID`, or `APPLE_KEYCHAIN`/`APPLE_KEYCHAIN_PROFILE`/`APPLE_TEAM_ID`. The Windows installer is intentionally unsigned.
+Apple signing and notarization should be configured as GitHub repository secrets for the release workflow. Use `CSC_LINK` and `CSC_KEY_PASSWORD` for the Developer ID certificate, optionally `CSC_NAME`, plus one notarization credential set: `APPLE_API_KEY`/`APPLE_API_KEY_ID`/`APPLE_API_ISSUER`/`APPLE_TEAM_ID`, `APPLE_ID`/`APPLE_APP_SPECIFIC_PASSWORD`/`APPLE_TEAM_ID`, or `APPLE_KEYCHAIN`/`APPLE_KEYCHAIN_PROFILE`/`APPLE_TEAM_ID`. The Windows installer is signed with Azure Artifact Signing once the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` repository variables are set; until then it is built unsigned.
 
 Use `./release 4.1.0 --no-push` to create the version commit and tag locally without starting the workflow.
 

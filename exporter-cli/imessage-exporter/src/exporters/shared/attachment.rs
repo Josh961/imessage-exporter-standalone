@@ -7,7 +7,7 @@ use imessage_database::tables::{
 
 use crate::{
     app::{
-        compatibility::attachment_manager::{AttachmentManagerMode, Plan},
+        compatibility::attachment_manager::{AttachmentManagerMode, Plan, wants_video_still},
         runtime::Config,
     },
     exporters::shared::driver::ExportState,
@@ -20,7 +20,7 @@ pub(crate) use crate::app::compatibility::attachment_manager::ExportFile;
 /// variant of the same name.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AttachmentFailure {
-    /// No filename metadata on the row.
+    /// No filename metadata on the row, or a video without a still.
     MissingFilename,
     /// Failure to process the file, with the attachment's display name.
     NamedFile(String),
@@ -97,6 +97,11 @@ pub(crate) fn prepare_attachment<'a>(
         Ok(file) => file,
         Err(why) => {
             state.pb.println(why);
+            // The name of a video nobody can see says nothing in a transcript
+            // whose videos are pictures, so note only that it is missing.
+            if wants_video_still(attachment, config) {
+                return Err(AttachmentFailure::MissingFilename);
+            }
             return Err(AttachmentFailure::NamedFile(name.to_string()));
         }
     };

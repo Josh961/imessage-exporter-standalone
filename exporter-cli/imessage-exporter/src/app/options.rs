@@ -50,7 +50,7 @@ pub const OPTION_CUSTOM_CONTACTS_DB_PATH: &str = "contacts-path";
 pub const OPTION_NO_PROGRESS: &str = "no-progress";
 pub const OPTION_USE_MESSAGE_TIMES: &str = "use-message-times";
 pub const OPTION_LIST_CONTACTS: &str = "list-contacts";
-pub const OPTION_SKIP_VIDEOS: &str = "skip-videos";
+pub const OPTION_VIDEO_STILLS: &str = "video-stills";
 
 // Other CLI Text
 pub const SUPPORTED_FILE_TYPES: &str = "txt, html";
@@ -103,8 +103,8 @@ pub struct Options {
     pub show_progress: bool,
     /// Whether to stamp transcript and attachment files with message dates.
     pub use_message_times: bool,
-    /// Whether to omit video attachments when copying files.
-    pub skip_videos: bool,
+    /// Whether to export a picture of each video, made by the calling app, in place of the video.
+    pub video_stills: bool,
 }
 
 // Redact the cleartext backup password from debug output.
@@ -134,7 +134,7 @@ impl std::fmt::Debug for Options {
             .field("contacts_path", &self.contacts_path)
             .field("show_progress", &self.show_progress)
             .field("use_message_times", &self.use_message_times)
-            .field("skip_videos", &self.skip_videos)
+            .field("video_stills", &self.video_stills)
             .finish()
     }
 }
@@ -162,7 +162,7 @@ impl Options {
         let contacts_path: Option<&String> = args.get_one(OPTION_CUSTOM_CONTACTS_DB_PATH);
         let show_progress = !args.get_flag(OPTION_NO_PROGRESS);
         let use_message_times = args.get_flag(OPTION_USE_MESSAGE_TIMES);
-        let skip_videos = args.get_flag(OPTION_SKIP_VIDEOS);
+        let video_stills = args.get_flag(OPTION_VIDEO_STILLS);
 
         // Build the export type
         let export_type: Option<ExportType> = match export_file_type {
@@ -188,7 +188,7 @@ impl Options {
                 (selected_chat_ids.is_some(), OPTION_SELECTED_CHAT_IDS),
                 (!show_progress, OPTION_NO_PROGRESS),
                 (use_message_times, OPTION_USE_MESSAGE_TIMES),
-                (skip_videos, OPTION_SKIP_VIDEOS),
+                (video_stills, OPTION_VIDEO_STILLS),
             ];
             for (set, opt) in format_deps {
                 if set {
@@ -221,7 +221,7 @@ impl Options {
             (selected_chat_ids.is_some(), OPTION_SELECTED_CHAT_IDS),
             (!show_progress, OPTION_NO_PROGRESS),
             (use_message_times, OPTION_USE_MESSAGE_TIMES),
-            (skip_videos, OPTION_SKIP_VIDEOS),
+            (video_stills, OPTION_VIDEO_STILLS),
         ];
         for (set, opt) in diag_conflicts {
             if diagnostic && set {
@@ -368,7 +368,7 @@ impl Options {
             contacts_path: contacts_path.cloned().map(PathBuf::from),
             show_progress,
             use_message_times,
-            skip_videos,
+            video_stills,
         })
     }
 
@@ -602,9 +602,9 @@ fn get_command() -> Command {
                 .display_order(19),
         )
         .arg(
-            Arg::new(OPTION_SKIP_VIDEOS)
-                .long(OPTION_SKIP_VIDEOS)
-                .help("Do not copy video attachments\nEvery other attachment type is still copied\nLive Photo sequences are treated as images and kept\n")
+            Arg::new(OPTION_VIDEO_STILLS)
+                .long(OPTION_VIDEO_STILLS)
+                .help("Export a picture of each video instead of the video\nFor use by an app: each picture is requested on stdout and answered on stdin\nEvery other attachment type is still copied\n")
                 .action(ArgAction::SetTrue)
                 .display_order(20),
         )
@@ -678,7 +678,7 @@ impl Options {
             // bars over test output.
             show_progress: false,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         }
     }
 }
@@ -733,7 +733,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -813,7 +813,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -848,7 +848,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -958,7 +958,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -1001,7 +1001,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -1058,7 +1058,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -1093,7 +1093,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -1129,7 +1129,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -1164,7 +1164,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -1199,7 +1199,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -1273,7 +1273,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
-            skip_videos: false,
+            video_stills: false,
         };
 
         assert_eq!(actual, expected);
@@ -1369,16 +1369,16 @@ mod arg_tests {
     }
 
     #[test]
-    fn can_build_option_skip_videos_flag() {
+    fn can_build_option_video_stills_flag() {
         let args =
-            get_command().get_matches_from(["imessage-exporter", "-f", "txt", "--skip-videos"]);
+            get_command().get_matches_from(["imessage-exporter", "-f", "txt", "--video-stills"]);
         let actual = Options::from_args(&args).unwrap();
-        assert!(actual.skip_videos);
+        assert!(actual.video_stills);
     }
 
     #[test]
-    fn cant_build_option_skip_videos_without_format() {
-        let args = get_command().get_matches_from(["imessage-exporter", "--skip-videos"]);
+    fn cant_build_option_video_stills_without_format() {
+        let args = get_command().get_matches_from(["imessage-exporter", "--video-stills"]);
         assert!(Options::from_args(&args).is_err());
     }
 

@@ -1,11 +1,12 @@
 import archiver from "archiver";
 import { spawn } from "child_process";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, protocol, session, shell } from "electron";
 import Store from "electron-store";
 import { createWriteStream } from "fs";
 import fs, { rm } from "fs/promises";
 import os from "os";
 import path from "path";
+import { createInterface } from "readline";
 import { fileURLToPath } from "url";
 import {
   deleteStoredBackup,
@@ -33,6 +34,11 @@ import {
   withDirectoryOnPath,
 } from "./image-converter.mjs";
 import { messagesSourceArgs, resolveMessagesSource } from "./messages-source.mjs";
+import {
+  answerStillRequest,
+  createVideoStillMaker,
+  registerVideoStillScheme,
+} from "./video-stills.mjs";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -48,6 +54,17 @@ if (SMOKE_TEST) {
     console.error(`SMOKE_TEST_FAIL unhandled rejection: ${reason}`);
     app.exit(1);
   });
+}
+
+registerVideoStillScheme(protocol);
+let videoStills = null;
+function getVideoStills() {
+  videoStills ??= createVideoStillMaker({
+    BrowserWindow,
+    session,
+    onError: (error) => console.error(`No still could be made of a video: ${error.message}`),
+  });
+  return videoStills;
 }
 
 const store = new Store();
@@ -144,7 +161,7 @@ app.whenReady().then(() => {
   createWindow();
 
   app.on("activate", function () {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) createWindow();
   });
 });
 
@@ -162,6 +179,11 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+
+  // The hidden window that makes video stills must not keep the app running
+  mainWindow.on("closed", () => {
+    if (process.platform !== "darwin") app.quit();
   });
 
   // In development, load from Vite dev server
@@ -183,12 +205,24 @@ function createWindow() {
 
   mainWindow.webContents.on("did-finish-load", () => {
     if (SMOKE_TEST) {
-      console.log("SMOKE_TEST_OK");
-      app.exit(0);
+      finishSmokeTest();
       return;
     }
     checkFullDiskAccess();
   });
+}
+
+// The page that makes video stills is only ever loaded by an export, so a
+// packaged build proves here that it can make one
+async function finishSmokeTest() {
+  const video = process.env.IMESSAGE_EXPORTER_SMOKE_TEST_VIDEO;
+  if (video && !(await getVideoStills().make(video, `${video}.jpeg`))) {
+    console.error("SMOKE_TEST_FAIL no still could be made of the sample video");
+    app.exit(1);
+    return;
+  }
+  console.log("SMOKE_TEST_OK");
+  app.exit(0);
 }
 
 async function checkFullDiskAccess() {
@@ -624,9 +658,9 @@ ipcMain.handle("run-exporter", async (event, exportParams) => {
     const exporterEnv = await getExporterEnv(backupPassword);
 
     let params = [];
-    // Videos are skipped: the My Forever Books importer cannot use them and
-    // they are the only attachments large enough to bloat the upload.
-    params.push("-f", "txt", "-c", "basic", "-b", "--skip-videos");
+    // A book shows a picture of each video, and the videos themselves would
+    // bloat the upload. The exporter asks this app for the pictures.
+    params.push("-f", "txt", "-c", "basic", "-b", "--video-stills");
     params.push(...messagesSourceArgs(source), "-o", uniqueTempFolder);
     params.push(...dateRangeArgs(startDate, endDate));
 
@@ -658,21 +692,20 @@ ipcMain.handle("run-exporter", async (event, exportParams) => {
       let stdout = "";
       let stderr = "";
 
-      // Listen for progress updates from the Rust exporter
-      exportProcess.stdout.on("data", (data) => {
-        const output = data.toString();
-        stdout += output;
+      // An answer can cross with the exporter stopping
+      exportProcess.stdin.on("error", () => {});
 
-        // Parse progress updates
-        const lines = output.split("\n");
-        for (const line of lines) {
-          if (line.startsWith("PROGRESS_JSON: ")) {
-            try {
-              const progressData = JSON.parse(line.substring("PROGRESS_JSON: ".length));
-              sendProgress(mapExporterProgress(progressData));
-            } catch {
-              // Ignore JSON parse errors
-            }
+      // Listen for progress updates and requests from the Rust exporter. Read
+      // by line: a request cut in two would leave the exporter waiting.
+      createInterface({ input: exportProcess.stdout }).on("line", (line) => {
+        stdout += `${line}\n`;
+        if (answerStillRequest(line, getVideoStills().make, exportProcess.stdin)) return;
+        if (line.startsWith("PROGRESS_JSON: ")) {
+          try {
+            const progressData = JSON.parse(line.substring("PROGRESS_JSON: ".length));
+            sendProgress(mapExporterProgress(progressData));
+          } catch {
+            // Ignore JSON parse errors
           }
         }
       });
@@ -696,6 +729,7 @@ ipcMain.handle("run-exporter", async (event, exportParams) => {
       });
 
       exportProcess.on("close", async (code) => {
+        getVideoStills().close();
         const error = code !== 0 ? new Error(`Process exited with code ${code}`) : null;
         const command = `"${executablePath}" ${params.join(" ")}`;
         const debugLogContent = debugMode

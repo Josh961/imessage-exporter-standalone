@@ -19,6 +19,7 @@
 *.png binary
 *.jpeg binary
 *.jpg binary
+*.mp4 binary
 *.exe binary
 electron-app/resources/** binary
 exporter-cli/imessage-database/test_data/** binary

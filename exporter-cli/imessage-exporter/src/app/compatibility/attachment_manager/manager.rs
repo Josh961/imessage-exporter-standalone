@@ -23,6 +23,7 @@ use crate::app::{
         },
         error::ConversionError,
         models::{AudioConverter, Converter, HardwareEncoder, ImageConverter, VideoConverter},
+        video_still::request_video_still,
     },
     runtime::Config,
 };
@@ -140,15 +141,6 @@ impl AttachmentManager {
             return Ok(Plan::Skip);
         }
 
-        // Videos are the only attachments large enough to matter for upload size.
-        // Live Photo sequences use a video MIME type but are small, so they stay.
-        if config.options.skip_videos
-            && let MediaType::Video(ext) = attachment.mime_type()
-            && !ext.eq_ignore_ascii_case("heics")
-        {
-            return Ok(Plan::Skip);
-        }
-
         let Some(target) = AttachmentTarget::resolve(message, attachment, config) else {
             return Err(ConversionError::UnresolvedPath {
                 transfer_name: attachment.transfer_name.clone(),
@@ -157,7 +149,12 @@ impl AttachmentManager {
 
         // Check for output on disk because a fresh attachment row is loaded
         // for each reference.
-        if let Some(file) = target.existing_copy(attachment) {
+        let existing = if wants_video_still(attachment, config) {
+            Some(still_file(&target, attachment)).filter(|file| file.path.exists())
+        } else {
+            target.existing_copy(attachment)
+        };
+        if let Some(file) = existing {
             return Ok(Plan::Reuse(file));
         }
 
@@ -218,6 +215,24 @@ impl AttachmentManager {
         // Ensure the file exists at the specified location
         if !from.exists() {
             return Err(ConversionError::NotFound { path: from });
+        }
+
+        if wants_video_still(attachment, config) {
+            let file = still_file(target, attachment);
+            let made = request_video_still(&from, &file.path);
+            if made {
+                update_file_metadata(target.source(), &file.path, message, config);
+            }
+            if is_temp && let Err(why) = remove_file(&from) {
+                eprintln!("Unable to remove encrypted file {}: {why}", from.display());
+            }
+            return if made {
+                Ok(file)
+            } else {
+                Err(ConversionError::NoVideoStill {
+                    path: target.source().to_path_buf(),
+                })
+            };
         }
 
         // Target path with the source extension; the converters reassign this to
@@ -307,84 +322,158 @@ impl AttachmentManager {
     }
 }
 
+// MARK: Video stills
+/// Whether this attachment is exported as a picture of the video it is.
+///
+/// Live Photo sequences use a video MIME type but are small, so they are copied
+/// like any other file. Some rows have no MIME type; those go by file name.
+pub(crate) fn wants_video_still(attachment: &Attachment, config: &Config) -> bool {
+    config.options.video_stills
+        && match attachment.mime_type() {
+            MediaType::Video(ext) => !ext.eq_ignore_ascii_case("heics"),
+            MediaType::Unknown => attachment.extension().is_some_and(|ext| {
+                ["mov", "mp4", "m4v", "3gp"]
+                    .iter()
+                    .any(|video| ext.eq_ignore_ascii_case(video))
+            }),
+            _ => false,
+        }
+}
+
+/// The picture a video is exported as: `<rowid>.jpeg`, beside the photos.
+fn still_file<'a>(target: &AttachmentTarget<'a>, attachment: &Attachment) -> ExportFile<'a> {
+    ExportFile {
+        path: target.raw_path(attachment).with_extension("jpeg"),
+        media_type: MediaType::Image("jpeg"),
+        name: target.name(),
+    }
+}
+
 #[cfg(test)]
-mod skip_videos_tests {
+mod video_stills_tests {
     use std::{fs, path::PathBuf};
 
     use crate::{
         Config, Options,
         app::{
-            compatibility::attachment_manager::{AttachmentManager, AttachmentManagerMode},
+            compatibility::{
+                attachment_manager::{AttachmentManager, AttachmentManagerMode, Plan},
+                error::ConversionError,
+            },
             export_type::ExportType,
             test_dir::unique_test_dir,
         },
     };
+    use imessage_database::tables::attachment::{Attachment, MediaType};
 
-    /// Run one attachment through the manager and report where it was copied, if anywhere.
-    fn copy_attachment(skip_videos: bool, mime_type: &str, file_name: &str) -> Option<PathBuf> {
-        let source = unique_test_dir("skip-videos-source").join(file_name);
-        fs::write(&source, b"attachment bytes").unwrap();
-
+    fn config(video_stills: bool) -> Config {
         let mut options = Options::fake_options(ExportType::Txt);
         options.attachment_manager = AttachmentManager::from(AttachmentManagerMode::Clone);
-        options.skip_videos = skip_videos;
-        let config = Config::fake_app(options);
-
-        let mut attachment = Config::fake_attachment();
-        attachment.filename = Some(source.to_string_lossy().into_owned());
-        attachment.mime_type = Some(mime_type.to_string());
-        attachment.transfer_name = Some(file_name.to_string());
-
-        let message = Config::fake_message();
-        let manager = &config.options.attachment_manager;
-        let plan = manager.plan(&message, &attachment, &config).unwrap();
-        manager
-            .execute(plan, &message, &attachment, &config)
-            .unwrap()
-            .map(|file| file.path)
+        options.video_stills = video_stills;
+        options.export_path = unique_test_dir("video-stills-export");
+        Config::fake_app(options)
     }
 
-    fn assert_copied(copied: Option<PathBuf>, extension: &str) {
-        let copied = copied.expect("attachment should have been copied");
-        assert!(copied.is_file(), "missing copy at {}", copied.display());
+    fn attachment(mime_type: Option<&str>, file_name: &str) -> Attachment {
+        let source = unique_test_dir("video-stills-source").join(file_name);
+        fs::write(&source, b"attachment bytes").unwrap();
+
+        let mut attachment = Config::fake_attachment();
+        attachment.rowid = 7;
+        attachment.filename = Some(source.to_string_lossy().into_owned());
+        attachment.mime_type = mime_type.map(str::to_string);
+        attachment.uti = None;
+        attachment.transfer_name = Some(file_name.to_string());
+        attachment
+    }
+
+    /// Run one attachment through the manager and report where it was copied.
+    /// No app answers in a test, so every request for a still fails.
+    fn export(
+        config: &Config,
+        attachment: &Attachment,
+    ) -> Result<Option<PathBuf>, ConversionError> {
+        let message = Config::fake_message();
+        let manager = &config.options.attachment_manager;
+        let plan = manager.plan(&message, attachment, config)?;
+        let file = manager.execute(plan, &message, attachment, config)?;
+        Ok(file.map(|file| file.path))
+    }
+
+    fn assert_copied(video_stills: bool, mime_type: &str, file_name: &str) {
+        let copied = export(
+            &config(video_stills),
+            &attachment(Some(mime_type), file_name),
+        )
+        .unwrap()
+        .expect("attachment should have been copied");
+        assert_eq!(fs::read(&copied).unwrap(), b"attachment bytes");
         assert_eq!(
             copied.extension().and_then(|ext| ext.to_str()),
-            Some(extension)
+            file_name.rsplit('.').next()
         );
+    }
+
+    fn still_path(config: &Config) -> PathBuf {
+        config
+            .attachment_path()
+            .join(config.conversation_attachment_path(Config::fake_message().chat_rowid()))
+            .join("7.jpeg")
     }
 
     #[test]
     fn videos_are_copied_by_default() {
-        assert_copied(copy_attachment(false, "video/quicktime", "clip.mov"), "mov");
-        assert_copied(copy_attachment(false, "video/mp4", "clip.mp4"), "mp4");
+        assert_copied(false, "video/quicktime", "clip.mov");
+        assert_copied(false, "video/mp4", "clip.mp4");
     }
 
     #[test]
-    fn skip_videos_leaves_videos_out() {
-        assert_eq!(copy_attachment(true, "video/quicktime", "clip.mov"), None);
-        assert_eq!(copy_attachment(true, "video/mp4", "clip.mp4"), None);
-        assert_eq!(copy_attachment(true, "video/x-m4v", "clip.m4v"), None);
+    fn a_video_without_a_still_is_left_out() {
+        for (mime_type, file_name) in [
+            (Some("video/quicktime"), "clip.mov"),
+            (Some("video/mp4"), "clip.mp4"),
+            (Some("video/x-m4v"), "clip.m4v"),
+            (None, "clip.MOV"),
+        ] {
+            let config = config(true);
+            let result = export(&config, &attachment(mime_type, file_name));
+            assert!(matches!(result, Err(ConversionError::NoVideoStill { .. })));
+
+            let left_behind = still_path(&config)
+                .parent()
+                .and_then(|dir| fs::read_dir(dir).ok())
+                .map_or(0, Iterator::count);
+            assert_eq!(left_behind, 0, "{file_name}");
+        }
     }
 
     #[test]
-    fn skip_videos_keeps_images() {
-        assert_copied(copy_attachment(true, "image/jpeg", "photo.jpg"), "jpg");
-        assert_copied(copy_attachment(true, "image/gif", "reaction.gif"), "gif");
+    fn a_second_reference_reuses_the_still() {
+        let config = config(true);
+        let still = still_path(&config);
+        fs::create_dir_all(still.parent().unwrap()).unwrap();
+        fs::write(&still, b"jpeg").unwrap();
+
+        let attachment = attachment(Some("video/quicktime"), "clip.mov");
+        let plan = config
+            .options
+            .attachment_manager
+            .plan(&Config::fake_message(), &attachment, &config)
+            .unwrap();
+        let Plan::Reuse(file) = plan else {
+            panic!("the still should have been reused");
+        };
+        assert_eq!(file.path, still);
+        assert_eq!(file.media_type, MediaType::Image("jpeg"));
     }
 
     #[test]
-    fn skip_videos_keeps_audio() {
-        assert_copied(copy_attachment(true, "audio/x-m4a", "voice.m4a"), "m4a");
-    }
-
-    #[test]
-    fn skip_videos_keeps_documents_and_contacts() {
-        assert_copied(copy_attachment(true, "application/pdf", "form.pdf"), "pdf");
-        assert_copied(copy_attachment(true, "text/vcard", "friend.vcf"), "vcf");
-    }
-
-    #[test]
-    fn skip_videos_keeps_live_photo_sequences() {
-        assert_copied(copy_attachment(true, "video/heics", "live.heics"), "heics");
+    fn everything_else_is_copied() {
+        assert_copied(true, "image/jpeg", "photo.jpg");
+        assert_copied(true, "image/gif", "reaction.gif");
+        assert_copied(true, "audio/x-m4a", "voice.m4a");
+        assert_copied(true, "application/pdf", "form.pdf");
+        assert_copied(true, "text/vcard", "friend.vcf");
+        assert_copied(true, "video/heics", "live.heics");
     }
 }

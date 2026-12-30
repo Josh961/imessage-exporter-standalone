@@ -23,6 +23,7 @@ const forkOnlyFiles = [
   'imessage-exporter/src/app/archive/mod.rs',
   'imessage-exporter/src/app/archive/tests.rs',
   'imessage-exporter/src/app/archive/transcript.rs',
+  'imessage-exporter/src/app/compatibility/video_still.rs',
 ];
 const contractFiles = [
   ...forkOnlyFiles,
@@ -33,13 +34,18 @@ const contractFiles = [
   'imessage-database/src/util/query_context.rs',
   'imessage-exporter/Cargo.toml',
   'imessage-exporter/src/app/compatibility/attachment_manager/manager.rs',
+  'imessage-exporter/src/app/compatibility/attachment_manager/mod.rs',
   'imessage-exporter/src/app/compatibility/backup.rs',
+  'imessage-exporter/src/app/compatibility/error.rs',
+  'imessage-exporter/src/app/compatibility/mod.rs',
   'imessage-exporter/src/app/compatibility/models.rs',
   'imessage-exporter/src/app/data_source.rs',
   'imessage-exporter/src/app/mod.rs',
   'imessage-exporter/src/app/options.rs',
   'imessage-exporter/src/app/progress.rs',
   'imessage-exporter/src/app/runtime.rs',
+  'imessage-exporter/src/exporters/shared/attachment.rs',
+  'imessage-exporter/src/exporters/txt/tests/attachments.rs',
 ];
 
 const unknownOptions = [...options].filter((option) => !['--help', '-h', '--force'].includes(option));

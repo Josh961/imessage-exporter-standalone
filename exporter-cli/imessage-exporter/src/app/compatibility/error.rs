@@ -14,6 +14,8 @@ pub enum ConversionError {
     DecryptFailed { path: PathBuf, source: RuntimeError },
     /// The resolved attachment path doesn't exist on disk.
     NotFound { path: PathBuf },
+    /// The calling app could not make a picture of the video.
+    NoVideoStill { path: PathBuf },
 }
 
 impl Display for ConversionError {
@@ -45,6 +47,9 @@ impl Display for ConversionError {
                     path.display()
                 )
             }
+            ConversionError::NoVideoStill { path } => {
+                write!(fmt, "No picture could be made of {}", path.display())
+            }
         }
     }
 }
@@ -53,7 +58,9 @@ impl std::error::Error for ConversionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ConversionError::DecryptFailed { source, .. } => Some(source),
-            ConversionError::UnresolvedPath { .. } | ConversionError::NotFound { .. } => None,
+            ConversionError::UnresolvedPath { .. }
+            | ConversionError::NotFound { .. }
+            | ConversionError::NoVideoStill { .. } => None,
         }
     }
 }

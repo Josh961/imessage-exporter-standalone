@@ -23,12 +23,12 @@ const requiredChecks = [
     labels: [
       ['list contacts option name', 'OPTION_LIST_CONTACTS'],
       ['selected chat IDs option name', 'OPTION_SELECTED_CHAT_IDS'],
-      ['skip videos option name', 'OPTION_SKIP_VIDEOS'],
+      ['video stills option name', 'OPTION_VIDEO_STILLS'],
       ['list contacts option field', 'list_contacts: bool'],
-      ['skip videos option field', 'skip_videos: bool'],
+      ['video stills option field', 'video_stills: bool'],
       ['list contacts clap arg', 'Arg::new(OPTION_LIST_CONTACTS)'],
       ['selected chat IDs clap arg', 'Arg::new(OPTION_SELECTED_CHAT_IDS)'],
-      ['skip videos clap arg', 'Arg::new(OPTION_SKIP_VIDEOS)'],
+      ['video stills clap arg', 'Arg::new(OPTION_VIDEO_STILLS)'],
     ],
   },
   {
@@ -68,7 +68,19 @@ const requiredChecks = [
   },
   {
     file: 'exporter-cli/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs',
-    labels: [['skip videos attachment gate', 'skip_videos']],
+    labels: [['video stills attachment gate', 'fn wants_video_still']],
+  },
+  {
+    file: 'exporter-cli/imessage-exporter/src/app/compatibility/video_still.rs',
+    labels: [['video still request stdout prefix', 'VIDEO_STILL_JSON: ']],
+  },
+  {
+    file: 'exporter-cli/imessage-exporter/src/exporters/shared/attachment.rs',
+    labels: [['no file name for a video without a still', 'wants_video_still(attachment, config)']],
+  },
+  {
+    file: 'electron-app/src/video-stills.mjs',
+    labels: [['video still request parser', 'VIDEO_STILL_JSON: ']],
   },
   {
     file: 'exporter-cli/imessage-exporter/src/app/compatibility/backup.rs',
@@ -84,7 +96,7 @@ const requiredChecks = [
       ['GROUP parser', 'GROUP|'],
       ['GROUP participant handles parser', 'participantHandles'],
       ['selected chat IDs export', '--chat-ids'],
-      ['skip videos export', '--skip-videos'],
+      ['video stills export', '--video-stills'],
       ['inclusive end date', 'dateRangeArgs(startDate, endDate)'],
       ['progress parser', 'PROGRESS_JSON:'],
       ['CLI no-chat sentinel mapping', 'No chatrooms were found with the supplied contacts.'],

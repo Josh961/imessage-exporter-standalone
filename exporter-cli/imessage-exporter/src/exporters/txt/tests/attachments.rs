@@ -398,3 +398,22 @@ fn can_format_txt_attachment_audio_transcript() {
         AttachmentRender::Embedded("Audio Message.caf\nTranscription: Test".to_string())
     );
 }
+
+#[test]
+fn a_video_without_a_still_names_no_file() {
+    let mut options = Options::fake_options(ExportType::Txt);
+    options.attachment_manager.mode = AttachmentManagerMode::Basic;
+    options.video_stills = true;
+    let config = Config::fake_app(options);
+    let exporter = TXT::new(&config).unwrap();
+
+    let message = Config::fake_message();
+    let mut attachment = Config::fake_attachment();
+    attachment.filename = Some("/not/on/this/computer/IMG_0001.MOV".to_string());
+    attachment.transfer_name = Some("IMG_0001.MOV".to_string());
+    attachment.mime_type = Some("video/quicktime".to_string());
+
+    let actual = exporter.format_attachment(&attachment, &message, &AttachmentMeta::default());
+
+    assert_eq!(actual, AttachmentRender::MissingFilename);
+}

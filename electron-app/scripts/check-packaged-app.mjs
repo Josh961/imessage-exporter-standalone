@@ -8,8 +8,9 @@
 //    whitelist and the app crashed at launch with ERR_MODULE_NOT_FOUND.
 // 2. Smoke test: launches the packaged executable with
 //    IMESSAGE_EXPORTER_SMOKE_TEST=1 and requires it to exit 0 after the
-//    renderer finishes loading. A missing module, broken preload, or missing
-//    renderer bundle all fail this gate.
+//    renderer finishes loading and a still has been made of a sample video. A
+//    missing module, broken preload, missing renderer bundle, or missing video
+//    decoder all fail this gate.
 //
 // Usage: node scripts/check-packaged-app.mjs [--app-dir <unpacked dir or .app>] [--skip-smoke]
 import { execFileSync, spawn } from "child_process";
@@ -23,6 +24,7 @@ import * as asar from "@electron/asar";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appDir = path.resolve(__dirname, "..");
 const distBuildDir = path.join(appDir, "dist-build");
+const SMOKE_TEST_VIDEO = path.join(__dirname, "smoke-test-video.mp4");
 const SMOKE_TIMEOUT_MS = Number(process.env.SMOKE_TEST_TIMEOUT_MS) || 60_000;
 
 const args = process.argv.slice(2);
@@ -171,10 +173,14 @@ function checkAsarImports(asarPath) {
   return { problems, checkedFiles: visited.size };
 }
 
-function smokeTest(executable) {
+function smokeTest(executable, video) {
   return new Promise((resolve) => {
     const child = spawn(executable, [], {
-      env: { ...process.env, IMESSAGE_EXPORTER_SMOKE_TEST: "1" },
+      env: {
+        ...process.env,
+        IMESSAGE_EXPORTER_SMOKE_TEST: "1",
+        IMESSAGE_EXPORTER_SMOKE_TEST_VIDEO: video,
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -292,13 +298,21 @@ if (skipSmoke) {
       }
       const executable = executableFor(stagedApp);
       console.log(`Smoke testing ${path.relative(appDir, smokeApp)} (staged in ${stagingDir})...`);
-      const result = await smokeTest(executable);
+      const video = path.join(stagingDir, "sample.mp4");
+      fs.copyFileSync(SMOKE_TEST_VIDEO, video);
+      const result = await smokeTest(executable, video);
+      if (result.ok && !fs.existsSync(`${video}.jpeg`)) {
+        result.ok = false;
+        result.reason = "no still was made of the sample video";
+      }
       if (!result.ok) {
         fail(`smoke test failed: ${result.reason}`);
         if (result.output.trim()) console.error(result.output.trim());
         process.exit(1);
       }
-      console.log("✔ smoke test passed (app launched, renderer loaded, clean exit)");
+      console.log(
+        "✔ smoke test passed (app launched, renderer loaded, video still made, clean exit)",
+      );
     } finally {
       fs.rmSync(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
     }

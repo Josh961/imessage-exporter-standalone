@@ -7,3 +7,4 @@ pub mod backup;
 pub mod converters;
 pub mod error;
 pub mod models;
+pub(crate) mod video_still;

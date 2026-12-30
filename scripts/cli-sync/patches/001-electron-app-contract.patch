@@ -2352,111 +2352,227 @@ index 0000000..d670be4
 +    }
 +}
 diff --git a/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs b/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs
-index 81b9da8..305d16d 100644
+index 81b9da8..ce938b7 100644
 --- a/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs
 +++ b/imessage-exporter/src/app/compatibility/attachment_manager/manager.rs
-@@ -140,6 +140,15 @@ impl AttachmentManager {
-             return Ok(Plan::Skip);
+@@ -23,6 +23,7 @@ use crate::app::{
+         },
+         error::ConversionError,
+         models::{AudioConverter, Converter, HardwareEncoder, ImageConverter, VideoConverter},
++        video_still::request_video_still,
+     },
+     runtime::Config,
+ };
+@@ -148,7 +149,12 @@ impl AttachmentManager {
+ 
+         // Check for output on disk because a fresh attachment row is loaded
+         // for each reference.
+-        if let Some(file) = target.existing_copy(attachment) {
++        let existing = if wants_video_still(attachment, config) {
++            Some(still_file(&target, attachment)).filter(|file| file.path.exists())
++        } else {
++            target.existing_copy(attachment)
++        };
++        if let Some(file) = existing {
+             return Ok(Plan::Reuse(file));
          }
  
-+        // Videos are the only attachments large enough to matter for upload size.
-+        // Live Photo sequences use a video MIME type but are small, so they stay.
-+        if config.options.skip_videos
-+            && let MediaType::Video(ext) = attachment.mime_type()
-+            && !ext.eq_ignore_ascii_case("heics")
-+        {
-+            return Ok(Plan::Skip);
+@@ -211,6 +217,24 @@ impl AttachmentManager {
+             return Err(ConversionError::NotFound { path: from });
+         }
+ 
++        if wants_video_still(attachment, config) {
++            let file = still_file(target, attachment);
++            let made = request_video_still(&from, &file.path);
++            if made {
++                update_file_metadata(target.source(), &file.path, message, config);
++            }
++            if is_temp && let Err(why) = remove_file(&from) {
++                eprintln!("Unable to remove encrypted file {}: {why}", from.display());
++            }
++            return if made {
++                Ok(file)
++            } else {
++                Err(ConversionError::NoVideoStill {
++                    path: target.source().to_path_buf(),
++                })
++            };
 +        }
 +
-         let Some(target) = AttachmentTarget::resolve(message, attachment, config) else {
-             return Err(ConversionError::UnresolvedPath {
-                 transfer_name: attachment.transfer_name.clone(),
-@@ -297,3 +306,85 @@ impl AttachmentManager {
+         // Target path with the source extension; the converters reassign this to
+         // their output path on success and fall back to it on failure.
+         let mut to = target.raw_path(attachment);
+@@ -297,3 +321,159 @@ impl AttachmentManager {
          Ok(file)
      }
  }
 +
++// MARK: Video stills
++/// Whether this attachment is exported as a picture of the video it is.
++///
++/// Live Photo sequences use a video MIME type but are small, so they are copied
++/// like any other file. Some rows have no MIME type; those go by file name.
++pub(crate) fn wants_video_still(attachment: &Attachment, config: &Config) -> bool {
++    config.options.video_stills
++        && match attachment.mime_type() {
++            MediaType::Video(ext) => !ext.eq_ignore_ascii_case("heics"),
++            MediaType::Unknown => attachment.extension().is_some_and(|ext| {
++                ["mov", "mp4", "m4v", "3gp"]
++                    .iter()
++                    .any(|video| ext.eq_ignore_ascii_case(video))
++            }),
++            _ => false,
++        }
++}
++
++/// The picture a video is exported as: `<rowid>.jpeg`, beside the photos.
++fn still_file<'a>(target: &AttachmentTarget<'a>, attachment: &Attachment) -> ExportFile<'a> {
++    ExportFile {
++        path: target.raw_path(attachment).with_extension("jpeg"),
++        media_type: MediaType::Image("jpeg"),
++        name: target.name(),
++    }
++}
++
 +#[cfg(test)]
-+mod skip_videos_tests {
++mod video_stills_tests {
 +    use std::{fs, path::PathBuf};
 +
 +    use crate::{
 +        Config, Options,
 +        app::{
-+            compatibility::attachment_manager::{AttachmentManager, AttachmentManagerMode},
++            compatibility::{
++                attachment_manager::{AttachmentManager, AttachmentManagerMode, Plan},
++                error::ConversionError,
++            },
 +            export_type::ExportType,
 +            test_dir::unique_test_dir,
 +        },
 +    };
++    use imessage_database::tables::attachment::{Attachment, MediaType};
 +
-+    /// Run one attachment through the manager and report where it was copied, if anywhere.
-+    fn copy_attachment(skip_videos: bool, mime_type: &str, file_name: &str) -> Option<PathBuf> {
-+        let source = unique_test_dir("skip-videos-source").join(file_name);
-+        fs::write(&source, b"attachment bytes").unwrap();
-+
++    fn config(video_stills: bool) -> Config {
 +        let mut options = Options::fake_options(ExportType::Txt);
 +        options.attachment_manager = AttachmentManager::from(AttachmentManagerMode::Clone);
-+        options.skip_videos = skip_videos;
-+        let config = Config::fake_app(options);
-+
-+        let mut attachment = Config::fake_attachment();
-+        attachment.filename = Some(source.to_string_lossy().into_owned());
-+        attachment.mime_type = Some(mime_type.to_string());
-+        attachment.transfer_name = Some(file_name.to_string());
-+
-+        let message = Config::fake_message();
-+        let manager = &config.options.attachment_manager;
-+        let plan = manager.plan(&message, &attachment, &config).unwrap();
-+        manager
-+            .execute(plan, &message, &attachment, &config)
-+            .unwrap()
-+            .map(|file| file.path)
++        options.video_stills = video_stills;
++        options.export_path = unique_test_dir("video-stills-export");
++        Config::fake_app(options)
 +    }
 +
-+    fn assert_copied(copied: Option<PathBuf>, extension: &str) {
-+        let copied = copied.expect("attachment should have been copied");
-+        assert!(copied.is_file(), "missing copy at {}", copied.display());
++    fn attachment(mime_type: Option<&str>, file_name: &str) -> Attachment {
++        let source = unique_test_dir("video-stills-source").join(file_name);
++        fs::write(&source, b"attachment bytes").unwrap();
++
++        let mut attachment = Config::fake_attachment();
++        attachment.rowid = 7;
++        attachment.filename = Some(source.to_string_lossy().into_owned());
++        attachment.mime_type = mime_type.map(str::to_string);
++        attachment.uti = None;
++        attachment.transfer_name = Some(file_name.to_string());
++        attachment
++    }
++
++    /// Run one attachment through the manager and report where it was copied.
++    /// No app answers in a test, so every request for a still fails.
++    fn export(
++        config: &Config,
++        attachment: &Attachment,
++    ) -> Result<Option<PathBuf>, ConversionError> {
++        let message = Config::fake_message();
++        let manager = &config.options.attachment_manager;
++        let plan = manager.plan(&message, attachment, config)?;
++        let file = manager.execute(plan, &message, attachment, config)?;
++        Ok(file.map(|file| file.path))
++    }
++
++    fn assert_copied(video_stills: bool, mime_type: &str, file_name: &str) {
++        let copied = export(
++            &config(video_stills),
++            &attachment(Some(mime_type), file_name),
++        )
++        .unwrap()
++        .expect("attachment should have been copied");
++        assert_eq!(fs::read(&copied).unwrap(), b"attachment bytes");
 +        assert_eq!(
 +            copied.extension().and_then(|ext| ext.to_str()),
-+            Some(extension)
++            file_name.rsplit('.').next()
 +        );
++    }
++
++    fn still_path(config: &Config) -> PathBuf {
++        config
++            .attachment_path()
++            .join(config.conversation_attachment_path(Config::fake_message().chat_rowid()))
++            .join("7.jpeg")
 +    }
 +
 +    #[test]
 +    fn videos_are_copied_by_default() {
-+        assert_copied(copy_attachment(false, "video/quicktime", "clip.mov"), "mov");
-+        assert_copied(copy_attachment(false, "video/mp4", "clip.mp4"), "mp4");
++        assert_copied(false, "video/quicktime", "clip.mov");
++        assert_copied(false, "video/mp4", "clip.mp4");
 +    }
 +
 +    #[test]
-+    fn skip_videos_leaves_videos_out() {
-+        assert_eq!(copy_attachment(true, "video/quicktime", "clip.mov"), None);
-+        assert_eq!(copy_attachment(true, "video/mp4", "clip.mp4"), None);
-+        assert_eq!(copy_attachment(true, "video/x-m4v", "clip.m4v"), None);
++    fn a_video_without_a_still_is_left_out() {
++        for (mime_type, file_name) in [
++            (Some("video/quicktime"), "clip.mov"),
++            (Some("video/mp4"), "clip.mp4"),
++            (Some("video/x-m4v"), "clip.m4v"),
++            (None, "clip.MOV"),
++        ] {
++            let config = config(true);
++            let result = export(&config, &attachment(mime_type, file_name));
++            assert!(matches!(result, Err(ConversionError::NoVideoStill { .. })));
++
++            let left_behind = still_path(&config)
++                .parent()
++                .and_then(|dir| fs::read_dir(dir).ok())
++                .map_or(0, Iterator::count);
++            assert_eq!(left_behind, 0, "{file_name}");
++        }
 +    }
 +
 +    #[test]
-+    fn skip_videos_keeps_images() {
-+        assert_copied(copy_attachment(true, "image/jpeg", "photo.jpg"), "jpg");
-+        assert_copied(copy_attachment(true, "image/gif", "reaction.gif"), "gif");
++    fn a_second_reference_reuses_the_still() {
++        let config = config(true);
++        let still = still_path(&config);
++        fs::create_dir_all(still.parent().unwrap()).unwrap();
++        fs::write(&still, b"jpeg").unwrap();
++
++        let attachment = attachment(Some("video/quicktime"), "clip.mov");
++        let plan = config
++            .options
++            .attachment_manager
++            .plan(&Config::fake_message(), &attachment, &config)
++            .unwrap();
++        let Plan::Reuse(file) = plan else {
++            panic!("the still should have been reused");
++        };
++        assert_eq!(file.path, still);
++        assert_eq!(file.media_type, MediaType::Image("jpeg"));
 +    }
 +
 +    #[test]
-+    fn skip_videos_keeps_audio() {
-+        assert_copied(copy_attachment(true, "audio/x-m4a", "voice.m4a"), "m4a");
-+    }
-+
-+    #[test]
-+    fn skip_videos_keeps_documents_and_contacts() {
-+        assert_copied(copy_attachment(true, "application/pdf", "form.pdf"), "pdf");
-+        assert_copied(copy_attachment(true, "text/vcard", "friend.vcf"), "vcf");
-+    }
-+
-+    #[test]
-+    fn skip_videos_keeps_live_photo_sequences() {
-+        assert_copied(copy_attachment(true, "video/heics", "live.heics"), "heics");
++    fn everything_else_is_copied() {
++        assert_copied(true, "image/jpeg", "photo.jpg");
++        assert_copied(true, "image/gif", "reaction.gif");
++        assert_copied(true, "audio/x-m4a", "voice.m4a");
++        assert_copied(true, "application/pdf", "form.pdf");
++        assert_copied(true, "text/vcard", "friend.vcf");
++        assert_copied(true, "video/heics", "live.heics");
 +    }
 +}
+diff --git a/imessage-exporter/src/app/compatibility/attachment_manager/mod.rs b/imessage-exporter/src/app/compatibility/attachment_manager/mod.rs
+index b31a48d..3353a54 100644
+--- a/imessage-exporter/src/app/compatibility/attachment_manager/mod.rs
++++ b/imessage-exporter/src/app/compatibility/attachment_manager/mod.rs
+@@ -8,5 +8,6 @@ mod plan;
+ mod target;
+ 
+ pub use manager::AttachmentManager;
++pub(crate) use manager::wants_video_still;
+ pub use mode::AttachmentManagerMode;
+ pub(crate) use plan::{ExportFile, Plan};
 diff --git a/imessage-exporter/src/app/compatibility/backup.rs b/imessage-exporter/src/app/compatibility/backup.rs
 index f36bc47..ecb298e 100644
 --- a/imessage-exporter/src/app/compatibility/backup.rs
@@ -2509,6 +2625,49 @@ index f36bc47..ecb298e 100644
  /// Prompt the user for the backup password, reading from the controlling terminal.
  fn prompt_for_password() -> Result<String, RuntimeError> {
      if !stdin().is_terminal() {
+diff --git a/imessage-exporter/src/app/compatibility/error.rs b/imessage-exporter/src/app/compatibility/error.rs
+index 23a544a..6910b1e 100644
+--- a/imessage-exporter/src/app/compatibility/error.rs
++++ b/imessage-exporter/src/app/compatibility/error.rs
+@@ -14,6 +14,8 @@ pub enum ConversionError {
+     DecryptFailed { path: PathBuf, source: RuntimeError },
+     /// The resolved attachment path doesn't exist on disk.
+     NotFound { path: PathBuf },
++    /// The calling app could not make a picture of the video.
++    NoVideoStill { path: PathBuf },
+ }
+ 
+ impl Display for ConversionError {
+@@ -45,6 +47,9 @@ impl Display for ConversionError {
+                     path.display()
+                 )
+             }
++            ConversionError::NoVideoStill { path } => {
++                write!(fmt, "No picture could be made of {}", path.display())
++            }
+         }
+     }
+ }
+@@ -53,7 +58,9 @@ impl std::error::Error for ConversionError {
+     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+         match self {
+             ConversionError::DecryptFailed { source, .. } => Some(source),
+-            ConversionError::UnresolvedPath { .. } | ConversionError::NotFound { .. } => None,
++            ConversionError::UnresolvedPath { .. }
++            | ConversionError::NotFound { .. }
++            | ConversionError::NoVideoStill { .. } => None,
+         }
+     }
+ }
+diff --git a/imessage-exporter/src/app/compatibility/mod.rs b/imessage-exporter/src/app/compatibility/mod.rs
+index 05c7e5e..f3e9008 100644
+--- a/imessage-exporter/src/app/compatibility/mod.rs
++++ b/imessage-exporter/src/app/compatibility/mod.rs
+@@ -7,3 +7,4 @@ pub mod backup;
+ pub mod converters;
+ pub mod error;
+ pub mod models;
++pub(crate) mod video_still;
 diff --git a/imessage-exporter/src/app/compatibility/models.rs b/imessage-exporter/src/app/compatibility/models.rs
 index 3fb9c25..5319576 100644
 --- a/imessage-exporter/src/app/compatibility/models.rs
@@ -2523,6 +2682,130 @@ index 3fb9c25..5319576 100644
          assert!(exists("ls"));
      }
  
+diff --git a/imessage-exporter/src/app/compatibility/video_still.rs b/imessage-exporter/src/app/compatibility/video_still.rs
+new file mode 100644
+index 0000000..fb079f1
+--- /dev/null
++++ b/imessage-exporter/src/app/compatibility/video_still.rs
+@@ -0,0 +1,118 @@
++/*!
++ Pictures of videos, made by the app that runs the exporter.
++
++ The exporter cannot decode video, and the computers it runs on rarely have a
++ program that can. With `--video-stills` it asks the calling app instead: one
++ line of JSON on stdout per video, then it waits for one line on stdin.
++
++ ```text
++ VIDEO_STILL_JSON: {"source":"/path/to/IMG_1.MOV","output":"/export/attachments/1/7.jpeg"}
++ ok
++ ```
++
++ Any other answer, or a closed stdin, means there is no picture.
++*/
++
++use std::{
++    io::{BufRead, Write, stdin, stdout},
++    path::Path,
++};
++
++use serde::Serialize;
++
++const REQUEST_PREFIX: &str = "VIDEO_STILL_JSON: ";
++const STILL_MADE: &str = "ok";
++
++#[derive(Serialize)]
++struct StillRequest<'a> {
++    source: &'a Path,
++    output: &'a Path,
++}
++
++/// Ask the calling app to write a picture of the video at `source` to
++/// `output`, and wait until it has. Returns whether there is one.
++pub(crate) fn request_video_still(source: &Path, output: &Path) -> bool {
++    // No app is there to answer a test, which would wait on the terminal
++    if cfg!(test) {
++        return false;
++    }
++    ask(&mut stdout().lock(), &mut stdin().lock(), source, output)
++}
++
++fn ask(
++    requests: &mut impl Write,
++    answers: &mut impl BufRead,
++    source: &Path,
++    output: &Path,
++) -> bool {
++    // Fails for a path that is not Unicode, which JSON cannot carry
++    let Ok(request) = serde_json::to_string(&StillRequest { source, output }) else {
++        return false;
++    };
++    if writeln!(requests, "{REQUEST_PREFIX}{request}")
++        .and_then(|()| requests.flush())
++        .is_err()
++    {
++        return false;
++    }
++
++    let mut answer = String::new();
++    answers.read_line(&mut answer).is_ok() && answer.trim() == STILL_MADE && output.is_file()
++}
++
++// MARK: Tests
++#[cfg(test)]
++mod tests {
++    use std::{fs, path::Path};
++
++    use super::ask;
++    use crate::app::test_dir::unique_test_dir;
++
++    #[test]
++    fn asks_on_one_line_and_reads_one_answer() {
++        let output = unique_test_dir("video-still").join("7.jpeg");
++        fs::write(&output, b"jpeg").unwrap();
++        let mut requests = Vec::new();
++        let mut answers = &b"ok\r\nfailed\n"[..];
++
++        assert!(ask(
++            &mut requests,
++            &mut answers,
++            Path::new("a \"b\"\\c.mov"),
++            &output
++        ));
++
++        let request = String::from_utf8(requests).unwrap();
++        let json = request.strip_prefix("VIDEO_STILL_JSON: ").unwrap();
++        assert_eq!(json.matches('\n').count(), 1);
++        let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
++        assert_eq!(parsed["source"], "a \"b\"\\c.mov");
++        assert_eq!(parsed["output"], output.to_str().unwrap());
++        assert_eq!(answers, b"failed\n");
++    }
++
++    #[test]
++    fn has_no_still_without_a_yes() {
++        let output = unique_test_dir("video-still-no").join("7.jpeg");
++        fs::write(&output, b"jpeg").unwrap();
++        for answer in ["failed\n", "\n", ""] {
++            assert!(!ask(
++                &mut Vec::new(),
++                &mut answer.as_bytes(),
++                Path::new("a.mov"),
++                &output
++            ));
++        }
++    }
++
++    #[test]
++    fn does_not_trust_a_yes_without_a_file() {
++        let output = unique_test_dir("video-still-lie").join("7.jpeg");
++        assert!(!ask(
++            &mut Vec::new(),
++            &mut &b"ok\n"[..],
++            Path::new("a.mov"),
++            &output
++        ));
++    }
++}
 diff --git a/imessage-exporter/src/app/data_source.rs b/imessage-exporter/src/app/data_source.rs
 index 2e84ac8..6628fbf 100644
 --- a/imessage-exporter/src/app/data_source.rs
@@ -2603,7 +2886,7 @@ index d1793b7..71fa9e0 100644
  pub mod contacts;
  pub mod data_source;
 diff --git a/imessage-exporter/src/app/options.rs b/imessage-exporter/src/app/options.rs
-index 859a6ea..121fc29 100644
+index 859a6ea..0b0040b 100644
 --- a/imessage-exporter/src/app/options.rs
 +++ b/imessage-exporter/src/app/options.rs
 @@ -2,7 +2,7 @@
@@ -2625,7 +2908,7 @@ index 859a6ea..121fc29 100644
  pub const OPTION_NO_PROGRESS: &str = "no-progress";
  pub const OPTION_USE_MESSAGE_TIMES: &str = "use-message-times";
 +pub const OPTION_LIST_CONTACTS: &str = "list-contacts";
-+pub const OPTION_SKIP_VIDEOS: &str = "skip-videos";
++pub const OPTION_VIDEO_STILLS: &str = "video-stills";
  
  // Other CLI Text
  pub const SUPPORTED_FILE_TYPES: &str = "txt, html";
@@ -2642,8 +2925,8 @@ index 859a6ea..121fc29 100644
      pub show_progress: bool,
      /// Whether to stamp transcript and attachment files with message dates.
      pub use_message_times: bool,
-+    /// Whether to omit video attachments when copying files.
-+    pub skip_videos: bool,
++    /// Whether to export a picture of each video, made by the calling app, in place of the video.
++    pub video_stills: bool,
  }
  
  // Redact the cleartext backup password from debug output.
@@ -2659,7 +2942,7 @@ index 859a6ea..121fc29 100644
              .field("contacts_path", &self.contacts_path)
              .field("show_progress", &self.show_progress)
              .field("use_message_times", &self.use_message_times)
-+            .field("skip_videos", &self.skip_videos)
++            .field("video_stills", &self.video_stills)
              .finish()
      }
  }
@@ -2680,7 +2963,7 @@ index 859a6ea..121fc29 100644
          let contacts_path: Option<&String> = args.get_one(OPTION_CUSTOM_CONTACTS_DB_PATH);
          let show_progress = !args.get_flag(OPTION_NO_PROGRESS);
          let use_message_times = args.get_flag(OPTION_USE_MESSAGE_TIMES);
-+        let skip_videos = args.get_flag(OPTION_SKIP_VIDEOS);
++        let video_stills = args.get_flag(OPTION_VIDEO_STILLS);
  
          // Build the export type
          let export_type: Option<ExportType> = match export_file_type {
@@ -2691,7 +2974,7 @@ index 859a6ea..121fc29 100644
 +                (selected_chat_ids.is_some(), OPTION_SELECTED_CHAT_IDS),
                  (!show_progress, OPTION_NO_PROGRESS),
                  (use_message_times, OPTION_USE_MESSAGE_TIMES),
-+                (skip_videos, OPTION_SKIP_VIDEOS),
++                (video_stills, OPTION_VIDEO_STILLS),
              ];
              for (set, opt) in format_deps {
                  if set {
@@ -2721,7 +3004,7 @@ index 859a6ea..121fc29 100644
 +            (selected_chat_ids.is_some(), OPTION_SELECTED_CHAT_IDS),
              (!show_progress, OPTION_NO_PROGRESS),
              (use_message_times, OPTION_USE_MESSAGE_TIMES),
-+            (skip_videos, OPTION_SKIP_VIDEOS),
++            (video_stills, OPTION_VIDEO_STILLS),
          ];
          for (set, opt) in diag_conflicts {
              if diagnostic && set {
@@ -2760,7 +3043,7 @@ index 859a6ea..121fc29 100644
              contacts_path: contacts_path.cloned().map(PathBuf::from),
              show_progress,
              use_message_times,
-+            skip_videos,
++            video_stills,
          })
      }
  
@@ -2934,9 +3217,9 @@ index 859a6ea..121fc29 100644
 +                .display_order(19),
 +        )
 +        .arg(
-+            Arg::new(OPTION_SKIP_VIDEOS)
-+                .long(OPTION_SKIP_VIDEOS)
-+                .help("Do not copy video attachments\nEvery other attachment type is still copied\nLive Photo sequences are treated as images and kept\n")
++            Arg::new(OPTION_VIDEO_STILLS)
++                .long(OPTION_VIDEO_STILLS)
++                .help("Export a picture of each video instead of the video\nFor use by an app: each picture is requested on stdout and answered on stdin\nEvery other attachment type is still copied\n")
 +                .action(ArgAction::SetTrue)
 +                .display_order(20),
          )
@@ -2990,7 +3273,7 @@ index 859a6ea..121fc29 100644
              // bars over test output.
              show_progress: false,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          }
      }
  }
@@ -3015,7 +3298,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3031,7 +3314,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3047,7 +3330,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3063,7 +3346,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3079,7 +3362,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3095,7 +3378,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3111,7 +3394,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3127,7 +3410,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3143,7 +3426,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3159,7 +3442,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3175,7 +3458,7 @@ index 859a6ea..121fc29 100644
              contacts_path: None,
              show_progress: true,
              use_message_times: false,
-+            skip_videos: false,
++            video_stills: false,
          };
  
          assert_eq!(actual, expected);
@@ -3256,16 +3539,16 @@ index 859a6ea..121fc29 100644
 +    }
 +
 +    #[test]
-+    fn can_build_option_skip_videos_flag() {
++    fn can_build_option_video_stills_flag() {
 +        let args =
-+            get_command().get_matches_from(["imessage-exporter", "-f", "txt", "--skip-videos"]);
++            get_command().get_matches_from(["imessage-exporter", "-f", "txt", "--video-stills"]);
 +        let actual = Options::from_args(&args).unwrap();
-+        assert!(actual.skip_videos);
++        assert!(actual.video_stills);
 +    }
 +
 +    #[test]
-+    fn cant_build_option_skip_videos_without_format() {
-+        let args = get_command().get_matches_from(["imessage-exporter", "--skip-videos"]);
++    fn cant_build_option_video_stills_without_format() {
++        let args = get_command().get_matches_from(["imessage-exporter", "--video-stills"]);
 +        assert!(Options::from_args(&args).is_err());
 +    }
 +
@@ -4232,3 +4515,64 @@ index be4d3d4..f0482a1 100644
 +        assert!(!export_path.exists() || std::fs::read_dir(&export_path).unwrap().next().is_none());
      }
  }
+diff --git a/imessage-exporter/src/exporters/shared/attachment.rs b/imessage-exporter/src/exporters/shared/attachment.rs
+index f628e78..c3820c1 100644
+--- a/imessage-exporter/src/exporters/shared/attachment.rs
++++ b/imessage-exporter/src/exporters/shared/attachment.rs
+@@ -7,7 +7,7 @@ use imessage_database::tables::{
+ 
+ use crate::{
+     app::{
+-        compatibility::attachment_manager::{AttachmentManagerMode, Plan},
++        compatibility::attachment_manager::{AttachmentManagerMode, Plan, wants_video_still},
+         runtime::Config,
+     },
+     exporters::shared::driver::ExportState,
+@@ -20,7 +20,7 @@ pub(crate) use crate::app::compatibility::attachment_manager::ExportFile;
+ /// variant of the same name.
+ #[derive(Debug, PartialEq, Eq)]
+ pub(crate) enum AttachmentFailure {
+-    /// No filename metadata on the row.
++    /// No filename metadata on the row, or a video without a still.
+     MissingFilename,
+     /// Failure to process the file, with the attachment's display name.
+     NamedFile(String),
+@@ -97,6 +97,11 @@ pub(crate) fn prepare_attachment<'a>(
+         Ok(file) => file,
+         Err(why) => {
+             state.pb.println(why);
++            // The name of a video nobody can see says nothing in a transcript
++            // whose videos are pictures, so note only that it is missing.
++            if wants_video_still(attachment, config) {
++                return Err(AttachmentFailure::MissingFilename);
++            }
+             return Err(AttachmentFailure::NamedFile(name.to_string()));
+         }
+     };
+diff --git a/imessage-exporter/src/exporters/txt/tests/attachments.rs b/imessage-exporter/src/exporters/txt/tests/attachments.rs
+index 04a88ad..9f3a892 100644
+--- a/imessage-exporter/src/exporters/txt/tests/attachments.rs
++++ b/imessage-exporter/src/exporters/txt/tests/attachments.rs
+@@ -398,3 +398,22 @@ fn can_format_txt_attachment_audio_transcript() {
+         AttachmentRender::Embedded("Audio Message.caf\nTranscription: Test".to_string())
+     );
+ }
++
++#[test]
++fn a_video_without_a_still_names_no_file() {
++    let mut options = Options::fake_options(ExportType::Txt);
++    options.attachment_manager.mode = AttachmentManagerMode::Basic;
++    options.video_stills = true;
++    let config = Config::fake_app(options);
++    let exporter = TXT::new(&config).unwrap();
++
++    let message = Config::fake_message();
++    let mut attachment = Config::fake_attachment();
++    attachment.filename = Some("/not/on/this/computer/IMG_0001.MOV".to_string());
++    attachment.transfer_name = Some("IMG_0001.MOV".to_string());
++    attachment.mime_type = Some("video/quicktime".to_string());
++
++    let actual = exporter.format_attachment(&attachment, &message, &AttachmentMeta::default());
++
++    assert_eq!(actual, AttachmentRender::MissingFilename);
++}
